@@ -34,7 +34,10 @@ and finishes the active atomic artifact. Never force-kill a scientific worker.
 
 Set `GAMBIT_SHARED_INPUTS_DIR=/srv/gambit/shared-inputs` for both the web/intake
 and research-worker services through explicit reviewed drop-ins. Do not set it
-on legacy frozen executors. An absent setting retains their old independent
+on legacy frozen executors. Their existing `ProtectSystem=strict` confinement
+also requires `ReadWritePaths=/srv/gambit/shared-inputs/requests`; grant only
+that request directory, keeping published artifacts read-only to consumers.
+An absent setting retains their old independent
 verification behavior; it is not a fallback after a configured artifact fails.
 Create `/etc/gambit/shared-inputs-enabled` only after code, permissions, source
 fingerprints and publisher commands have been checked. Service installation

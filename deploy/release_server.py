@@ -256,15 +256,24 @@ def preparation_quiescent(machine):
         if original == 'active': machine.start(unit)
 
 
+@contextmanager
+def release_quiescent(machine):
+    """Claim maintenance ownership before changing any service's state."""
+    machine.state.mkdir(parents=True, exist_ok=True)
+    with ExitStack() as locks:
+        guard(locks, machine.state/'control.lock')
+        guard(locks, machine.backup/'backup.lock')
+        with preparation_quiescent(machine):
+            yield
+
+
 def apply(machine, manifest, files, expected_plan):
-    with preparation_quiescent(machine):
-        return _apply(machine, manifest, files, expected_plan)
+    return _apply(machine, manifest, files, expected_plan)
 
 
 def _apply(machine, manifest, files, expected_plan):
     machine.state.mkdir(parents=True, exist_ok=True)
-    with ExitStack() as outer:
-        guard(outer, machine.state/'control.lock'); guard(outer, machine.backup/'backup.lock')
+    with release_quiescent(machine):
         unfinished = [p for p in machine.state.glob('*/receipt.json')
                       if json.loads(p.read_text()).get('status') in {'installing', 'rollback_required'}]
         if unfinished: raise RuntimeError('Recover the unfinished release before another deployment')
@@ -339,15 +348,13 @@ def _apply(machine, manifest, files, expected_plan):
 
 
 def rollback(machine, release_id):
-    with preparation_quiescent(machine):
-        return _rollback(machine, release_id)
+    return _rollback(machine, release_id)
 
 
 def _rollback(machine, release_id):
     if '/' in release_id or '..' in release_id: raise ValueError('Invalid release ID')
     folder = machine.state/release_id
-    with ExitStack() as outer:
-        guard(outer, machine.state/'control.lock'); guard(outer, machine.backup/'backup.lock')
+    with release_quiescent(machine):
         record = json.loads((folder/'receipt.json').read_text())
         require_packed_reader(machine.root, rollback_files(folder, record))
         machine.backup_ready(); machine.idle()

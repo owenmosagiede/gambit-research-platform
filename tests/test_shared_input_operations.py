@@ -83,3 +83,39 @@ class SharedReleaseTests(TestCase):
         self.machine.states[self.unit] = 'inactive'
         self.apply()
         self.assertEqual(self.machine.states[self.unit], 'inactive')
+
+    def test_backup_owned_apply_never_stops_or_restarts_publisher(self):
+        with (self.machine.backup / 'backup.lock').open('a+b') as descriptor:
+            fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            with self.assertRaisesRegex(RuntimeError, 'backup.lock'):
+                self.apply()
+        self.assertEqual(self.machine.events, [])
+        self.assertEqual(self.machine.states[self.unit], 'active')
+        self.assertEqual((self.machine.root / 'src/example.py').read_bytes(), b'old\n')
+
+    def test_backup_owned_rollback_never_stops_or_restarts_publisher(self):
+        receipt = self.apply()
+        self.machine.events.clear()
+        with (self.machine.backup / 'backup.lock').open('a+b') as descriptor:
+            fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            with self.assertRaisesRegex(RuntimeError, 'backup.lock'):
+                server.rollback(self.machine, receipt['release_id'])
+        self.assertEqual(self.machine.events, [])
+        self.assertEqual(self.machine.states[self.unit], 'active')
+        self.assertEqual((self.machine.root / 'src/example.py').read_bytes(), b'new\n')
+
+    def test_maintenance_locks_remain_owned_through_publisher_restart(self):
+        start = self.machine.start
+        restarts = []
+        def guarded_start(unit):
+            if unit == self.unit:
+                for path in (self.machine.state / 'control.lock', self.machine.backup / 'backup.lock'):
+                    with path.open('a+b') as descriptor:
+                        with self.assertRaises(BlockingIOError):
+                            fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                restarts.append(unit)
+            start(unit)
+        self.machine.start = guarded_start
+        receipt = self.apply()
+        server.rollback(self.machine, receipt['release_id'])
+        self.assertEqual(restarts, [self.unit, self.unit])
