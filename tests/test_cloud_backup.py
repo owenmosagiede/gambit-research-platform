@@ -192,7 +192,7 @@ class CloudBackupTests(unittest.TestCase):
                     if unit == backup.UNITS[0]: path.write_bytes(b'new mapping bytes')
                     stop(unit)
                 services.stop = change
-                with patch.object(backup, 'signature', side_effect=lambda p: fixed if p == path else original_signature(p)):
+                with patch.object(backup, 'signature', side_effect=lambda p,value=None: fixed if p == path else original_signature(p,value)):
                     target = Path(temp) / 'copy'
                     backup.stage({'research_platform': source}, target, services)
                 self.assertEqual((target / 'research_platform' / name).read_bytes(), b'new mapping bytes')
@@ -277,10 +277,81 @@ class CloudBackupTests(unittest.TestCase):
         services = FakeServices(); phases = []
         def progress(phase): phases.append((phase, dict(services.states)))
         backup.stage(self.sources, self.output, services, progress)
-        self.assertEqual([p[0] for p in phases], ['precopy_services_online', 'quiescent_reconciliation', 'verifying_staged_copy_services_online'])
+        self.assertEqual([p[0] for p in phases], ['precopy_services_online', 'quiescent_reconciliation',
+                         'pruning_staged_copy_services_online', 'verifying_staged_copy_services_online'])
         self.assertTrue(all(state == 'active' for state in phases[0][1].values()))
         self.assertTrue(all(state == 'inactive' for state in phases[1][1].values()))
         self.assertTrue(all(state == 'active' for state in phases[2][1].values()))
+        self.assertTrue(all(state == 'active' for state in phases[3][1].values()))
+
+    def test_unchanged_reconciliation_reuses_direntry_source_stat_and_one_target_lstat(self):
+        source=self.base/'metadata-source';source.mkdir()
+        for number in range(12):(source/str(number)).write_text('fixed bytes')
+        target=self.base/'metadata-copy';index=sqlite3.connect(':memory:')
+        try:
+            index.execute('create table files (path text primary key,signature text,sha256 text,bytes integer,seen integer) without rowid')
+            backup.copy_tree(source,target,index=index,label='fixture')
+            original=backup.Path.stat;original_lstat=backup.Path.lstat;calls=[];inside_lstat=[False]
+            def observed(path,*args,**kwargs):
+                if not inside_lstat[0] and path.parent in (source,target):calls.append((path,kwargs.get('follow_symlinks',True)))
+                return original(path,*args,**kwargs)
+            def observed_lstat(path,*args,**kwargs):
+                if path.parent in (source,target):calls.append((path,False))
+                inside_lstat[0]=True
+                try:return original_lstat(path,*args,**kwargs)
+                finally:inside_lstat[0]=False
+            with patch.object(backup.Path,'stat',observed),patch.object(backup.Path,'lstat',observed_lstat):
+                backup.copy_tree(source,target,index=index,label='fixture',reconcile=True)
+            # DirEntry.stat supplies each source signature without Path.stat.
+            # Every target gets one no-follow lstat, with no redundant exists,
+            # is_file, is_dir or signature stat calls for unchanged files.
+            self.assertEqual(len(calls),12)
+            self.assertTrue(all(path.parent==target and not follow for path,follow in calls))
+            self.assertEqual(index.execute('select count(*) from files where seen=1').fetchone()[0],12)
+        finally:index.close()
+
+    def test_stale_cleanup_runs_online_without_rereading_live_source(self):
+        stale=self.root/'stale';stale.write_text('old')
+        services=FakeServices();stop=services.stop;start=services.start;prune=backup.prune_staged
+        def stopping(unit):
+            if unit==backup.UNITS[0]:stale.unlink()
+            stop(unit)
+        def starting(unit):
+            start(unit)
+            if unit==backup.UNITS[0]:(self.root/'history.json').write_text('new online state after frozen copy')
+        def pruning(destination,index):
+            self.assertTrue(all(value=='active' for value in services.states.values()))
+            return prune(destination,index)
+        services.stop=stopping;services.start=starting
+        with patch.object(backup,'prune_staged',side_effect=pruning):
+            backup.stage(self.sources,self.output,services)
+        self.assertFalse((self.output/'research_platform/stale').exists())
+        self.assertNotEqual((self.output/'research_platform/history.json').read_bytes(),(self.root/'history.json').read_bytes())
+        backup.verify(self.output)
+
+    def test_large_conflicting_staging_subtree_is_removed_only_after_restart(self):
+        old=self.root/'old-directory';old.mkdir();(old/'old-child').write_text('old')
+        services=FakeServices();stop=services.stop;remove=backup.shutil.rmtree
+        def stopping(unit):
+            if unit==backup.UNITS[0]:
+                (old/'old-child').unlink();old.rmdir();old.write_text('replacement file')
+            stop(unit)
+        def removed(path,*args,**kwargs):
+            self.assertTrue(all(value=='active' for value in services.states.values()))
+            return remove(path,*args,**kwargs)
+        services.stop=stopping
+        with patch.object(backup.shutil,'rmtree',side_effect=removed):
+            backup.stage(self.sources,self.output,services)
+        self.assertEqual((self.output/'research_platform/old-directory').read_text(),'replacement file')
+        backup.verify(self.output)
+
+    def test_cleanup_failure_does_not_extend_quiescence_or_publish_success(self):
+        services=FakeServices()
+        with patch.object(backup,'prune_staged',side_effect=RuntimeError('fixture cleanup failure')):
+            with self.assertRaisesRegex(RuntimeError,'cleanup failure'):
+                backup.stage(self.sources,self.output,services)
+        self.assertTrue(all(value=='active' for value in services.states.values()))
+        self.assertFalse((self.output/'backup-manifest.json').exists())
 
     def run_backup_fixture(self, operator):
         volume = self.base / 'volume'; root = volume / 'research_platform'; root.mkdir(parents=True)

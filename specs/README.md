@@ -1,5 +1,9 @@
 # Specification index — foundation and bounded implementations
 
+[28 Shared input preparation](28_shared_input_preparation.md) specifies external
+funding and phase-safe return-Target verification, immutable shared publications,
+per-job P2 admission, and research waiting/resume semantics.
+
 > Current Submit/P1/P2 authority: [23 P1/P2 Submit execution](23_p1_p2_submit_execution.md)
 > implements the four-input submission, exact Scope routing, versioned kernels, local worker
 > and additive 0.8 research stores. Approved Research Spec `RSPEC_FX_SCOPE_ROUTED_SUBMIT`

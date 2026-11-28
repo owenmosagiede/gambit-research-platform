@@ -52,6 +52,7 @@ venv/
 /outputs/
 /dist/
 /release-checks.json
+/shared-input-equivalence.json
 /release-manifest.json
 /migration-manifest.json
 *.tar.gz.sha256

@@ -1,0 +1,323 @@
+"""Immutable bounded publications; consumers never create files or invoke builders."""
+from contextlib import contextmanager
+from datetime import datetime, timezone
+from datetime import date
+from pathlib import Path
+import builtins
+import fcntl
+import gzip
+import hashlib
+import json
+import os
+import re
+import shutil
+import stat
+import uuid
+import zlib
+
+from data.transformations.identity import canonical_bytes, digest
+from . import directory
+from .contracts import InvalidInput, MissingInput, key_for
+
+SCHEMA = 'gambit_shared_input_artifact_v1'
+CHUNK_BYTES = 1024 * 1024
+MAX_ROW_BYTES = 8 * 1024 * 1024
+MAX_JSON_BYTES = 16 * 1024 * 1024
+MAX_MANIFEST_BYTES = 32 * 1024 * 1024
+_NAME = re.compile(r'[A-Za-z][A-Za-z0-9_-]{0,95}\Z')
+_HEX = re.compile(r'[a-f0-9]{64}\Z')
+
+
+def _json(value):
+    def pairs(items):
+        out = {}
+        for k, v in items:
+            if k in out: raise InvalidInput('Duplicate shared-input JSON key')
+            out[k] = v
+        return out
+    try:
+        return json.loads(value, object_pairs_hook=pairs,
+                          parse_constant=lambda x: (_ for _ in ()).throw(InvalidInput('Nonfinite shared-input JSON')))
+    except (ValueError, TypeError, UnicodeError) as error:
+        raise InvalidInput('Invalid shared-input JSON') from error
+
+
+def _signature(path):
+    from data.verified_inputs import _signature as signature
+    return _json(json.dumps(signature(str(path))))
+
+
+def _file_signature(path):
+    info=path.lstat()
+    return [info.st_dev,info.st_ino,info.st_mode,info.st_size,info.st_mtime_ns,info.st_ctime_ns]
+
+
+def _ancestor_signature(path):
+    try:info=path.lstat()
+    except FileNotFoundError:return None
+    return (_file_signature(path) if stat.S_ISLNK(info.st_mode)
+            else [info.st_dev,info.st_ino,info.st_mode])
+
+
+def _ancestors(dependencies):
+    result={}
+    for name in dependencies:
+        for parent in Path(name).parents:
+            result[str(parent)]=_ancestor_signature(parent)
+    return result
+
+
+def _trusted(path, base, *, is_directory=False):
+    try:
+        info = path.lstat()
+        owner = base.lstat()
+    except FileNotFoundError as error:
+        raise InvalidInput('Published shared-input path is missing') from error
+    if (stat.S_ISLNK(info.st_mode) or (stat.S_ISDIR(info.st_mode) if is_directory else stat.S_ISREG(info.st_mode)) is False
+            or info.st_mode & 0o022 or info.st_uid != owner.st_uid
+            or path.resolve() != path or not path.is_relative_to(base)):
+        raise InvalidInput('Shared-input publication permissions or path are unsafe')
+    return info
+
+
+def _read(path, limit, base):
+    _trusted(path, base)
+    before = _signature(path)
+    if path.stat().st_size > limit: raise InvalidInput('Shared-input file exceeds its read bound')
+    with path.open('rb') as stream: raw = stream.read(limit + 1)
+    if len(raw) > limit or _signature(path) != before:
+        raise InvalidInput('Shared-input file changed during read')
+    return raw
+
+
+def _fsync(directory_path):
+    fd = os.open(directory_path, os.O_RDONLY)
+    try: os.fsync(fd)
+    finally: os.close(fd)
+
+
+def _write(path, raw):
+    with path.open('xb') as stream:
+        stream.write(raw); stream.flush(); os.fsync(stream.fileno())
+    os.chmod(path, 0o440)
+
+
+def _semantic(manifest):
+    return {k: manifest[k] for k in ('schema', 'id', 'version', 'descriptor', 'metadata', 'files')}
+
+
+def manifest_reference(manifest):
+    return {k: manifest[k] for k in ('id', 'version', 'content_sha256')}
+
+
+def _dependencies_unchanged(dependencies):
+    try: return all(_signature(Path(path)) == value for path, value in dependencies.items())
+    except (OSError, ValueError, TypeError): return False
+
+
+def _artifact(root, desc):
+    base = directory(root)
+    return base, base / 'artifacts' / key_for(desc)
+
+
+def open_artifact(root, desc):
+    base, folder = _artifact(root, desc)
+    if base.exists():_trusted(base,base,is_directory=True)
+    if folder.parent.exists():_trusted(folder.parent,base,is_directory=True)
+    if folder.is_symlink():raise InvalidInput('Shared-input artifact directory is a symlink')
+    revoked = base / 'revoked' / (key_for(desc) + '.json')
+    if revoked.exists() or revoked.is_symlink():
+        raise InvalidInput('Shared input is revoked; external investigation is required')
+    if not folder.exists(): raise MissingInput(desc)
+    _trusted(base, base, is_directory=True)
+    _trusted(folder.parent, base, is_directory=True)
+    _trusted(folder, base, is_directory=True)
+    manifest = _json(_read(folder / 'manifest.json', MAX_MANIFEST_BYTES, base))
+    required = {'schema','id','version','descriptor','source_root','metadata','files','file_witnesses','dependencies','ancestor_witnesses','created_at','content_sha256','manifest_sha256'}
+    if (type(manifest) is not dict or set(manifest) != required or manifest['schema'] != SCHEMA
+            or manifest['id'] != 'SHAREDINPUT_' + key_for(desc) or manifest['version'] != '1.0.0'
+            or manifest['descriptor'] != desc or manifest['source_root'] != str(Path(root).resolve())
+            or manifest['content_sha256'] != digest(_semantic(manifest))
+            or manifest['manifest_sha256'] != digest({k:v for k,v in manifest.items() if k != 'manifest_sha256'})
+            or type(manifest['files']) is not dict or type(manifest['dependencies']) is not dict
+            or type(manifest['file_witnesses']) is not dict
+            or type(manifest['ancestor_witnesses']) is not dict
+            or not _dependencies_unchanged(manifest['dependencies'])):
+        raise InvalidInput('Shared-input manifest or source dependencies differ')
+    try:
+        if _ancestors(manifest['dependencies'])!=manifest['ancestor_witnesses']:
+            raise InvalidInput('Shared-input source ancestry changed')
+    except OSError as error:raise InvalidInput('Shared-input source ancestry is unavailable') from error
+    for name,signature in manifest['file_witnesses'].items():
+        if not isinstance(name,str) or Path(name).name!=name or name in ('.','..'):
+            raise InvalidInput('Shared-input publication witness path differs')
+        path=folder/name;_trusted(path,base)
+        if _file_signature(path)!=signature:
+            raise InvalidInput('Shared-input publication file changed')
+    return manifest
+
+
+# Deliberate service-facing alias; all filesystem I/O in this module uses Path.open.
+open = open_artifact
+
+
+class Writer:
+    def __init__(self, root, stage):
+        self.root, self.stage = Path(root).resolve(), stage
+        self.files = {}
+        self.dependencies = {}
+
+    def dependency(self, path, *, allow_absent=False):
+        path = Path(path).absolute()
+        if not path.is_relative_to(self.root):
+            raise InvalidInput('Shared-input dependency escaped source root')
+        value = _signature(path)
+        if value is None and not allow_absent:raise InvalidInput('A declared source dependency is missing')
+        previous = self.dependencies.get(str(path), value)
+        if previous != value: raise InvalidInput('Source changed during preparation')
+        self.dependencies[str(path)] = value
+
+    def _name(self, name):
+        if not isinstance(name, str) or not _NAME.fullmatch(name) or name in self.files:
+            raise InvalidInput('Invalid or duplicate shared-input member name')
+
+    def write_json(self, name, value):
+        self._name(name); raw = canonical_bytes(value)
+        if len(raw) > MAX_JSON_BYTES: raise InvalidInput('Shared JSON exceeds read bound')
+        filename = name + '.json'; _write(self.stage / filename, raw)
+        self.files[name] = {'format':'json','file':filename,'sha256':hashlib.sha256(raw).hexdigest(),'bytes':len(raw)}
+
+    def write_rows(self, name, rows, *, date_field=None):
+        self._name(name)
+        if date_field is not None and not isinstance(date_field, str): raise InvalidInput('Invalid date field')
+        chunks=[]; pending=[]; size=0; count=0
+        def flush():
+            nonlocal pending, size
+            if not pending:return
+            raw=b''.join(line for line,_ in pending); compressed=gzip.compress(raw,mtime=0)
+            filename=name+'-'+str(len(chunks)).zfill(6)+'.jsonl.gz';_write(self.stage/filename,compressed)
+            chunk={'file':filename,'sha256':hashlib.sha256(compressed).hexdigest(),'bytes':len(compressed),'raw_bytes':len(raw),'rows':len(pending)}
+            if date_field is not None:
+                dates=[row[date_field] for _,row in pending]
+                try:
+                    if any(not isinstance(value,str) or date.fromisoformat(value).isoformat()!=value for value in dates):
+                        raise ValueError()
+                except (ValueError,TypeError):raise InvalidInput('Invalid date-indexed row') from None
+                chunk.update(date_start=min(dates),date_end=max(dates))
+            chunks.append(chunk);pending=[];size=0
+        for row in rows:
+            line=canonical_bytes(row)+b'\n'
+            if len(line)>MAX_ROW_BYTES:raise InvalidInput('Shared row exceeds read bound')
+            if pending and (size+len(line)>CHUNK_BYTES or len(pending)>=1024):flush()
+            pending.append((line,row));size+=len(line);count+=1
+        flush()
+        self.files[name]={'format':'jsonl_gzip','row_count':count,'date_field':date_field,'chunks':chunks}
+
+
+def build(root, desc, producer):
+    from data.verified_inputs import _DEPENDENCIES
+    from .witnesses import precise_definition_witnesses
+    from . import current
+    context=current(root)
+    if context is not None and context.role=='consumer':
+        raise InvalidInput('Research consumers cannot build shared inputs; request external preparation')
+    base, folder=_artifact(root,desc)
+    base.mkdir(parents=True,exist_ok=True,mode=0o750)
+    _trusted(base,base,is_directory=True)
+    for name in ('artifacts','locks','staging','revoked'):
+        p=base/name;p.mkdir(exist_ok=True,mode=0o750);_trusted(p,base,is_directory=True)
+    lock_path=base/'locks'/(key_for(desc)+'.lock')
+    with lock_path.open('a+b') as lease:
+        os.chmod(lock_path,0o640);fcntl.flock(lease,fcntl.LOCK_EX)
+        if folder.exists() or (base/'revoked'/(key_for(desc)+'.json')).exists():
+            return open_artifact(root,desc)
+        stage=base/'staging'/(key_for(desc)+'-'+uuid.uuid4().hex);stage.mkdir(mode=0o750)
+        writer=Writer(root,stage);captured={};token=_DEPENDENCIES.set(captured)
+        try:
+            with precise_definition_witnesses():metadata=producer(writer)
+            if type(metadata) is not dict:raise InvalidInput('Shared-input producer must return metadata')
+            for path,value in captured.items():
+                value=_json(json.dumps(value))
+                if path in writer.dependencies and writer.dependencies[path]!=value:
+                    raise InvalidInput('Source changed during shared-input preparation')
+                writer.dependencies[path]=value
+            if not _dependencies_unchanged(writer.dependencies):raise InvalidInput('Source changed during shared-input preparation')
+            manifest={'schema':SCHEMA,'id':'SHAREDINPUT_'+key_for(desc),'version':'1.0.0','descriptor':desc,'source_root':str(Path(root).resolve()),'metadata':metadata,'files':writer.files,'file_witnesses':{p.name:_file_signature(p) for p in stage.iterdir()},'dependencies':writer.dependencies,'ancestor_witnesses':_ancestors(writer.dependencies),'created_at':datetime.now(timezone.utc).isoformat()}
+            manifest['content_sha256']=digest(_semantic(manifest));manifest['manifest_sha256']=digest(manifest)
+            raw=canonical_bytes(manifest)
+            if len(raw)>MAX_MANIFEST_BYTES:raise InvalidInput('Shared-input manifest exceeds read bound')
+            _write(stage/'manifest.json',raw);_fsync(stage)
+            if folder.exists():raise InvalidInput('Conflicting shared-input publication')
+            os.rename(stage,folder);os.chmod(folder,0o550);_fsync(folder.parent)
+            return open_artifact(root,desc)
+        finally:
+            _DEPENDENCIES.reset(token)
+            if stage.exists():
+                os.chmod(stage,0o750);shutil.rmtree(stage)
+
+
+def _member(root, manifest, name):
+    fresh=open_artifact(root,manifest['descriptor'])
+    if fresh != manifest:raise InvalidInput('Shared-input manifest changed during consumption')
+    if name not in manifest['files']:raise InvalidInput('Shared-input member is missing')
+    return directory(root)/'artifacts'/key_for(manifest['descriptor']),manifest['files'][name]
+
+
+def _bytes(root, folder, entry, limit):
+    name=entry.get('file')
+    if not isinstance(name,str) or Path(name).name!=name or name in ('.','..'):
+        raise InvalidInput('Shared-input member path is invalid')
+    raw=_read(folder/name,limit,directory(root))
+    if len(raw)!=entry.get('bytes') or hashlib.sha256(raw).hexdigest()!=entry.get('sha256'):
+        raise InvalidInput('Shared-input member checksum differs')
+    return raw
+
+
+def read_json(root, manifest, name):
+    folder,entry=_member(root,manifest,name)
+    if entry.get('format')!='json':raise InvalidInput('Shared-input member format differs')
+    raw=_bytes(root,folder,entry,MAX_JSON_BYTES);value=_json(raw)
+    if canonical_bytes(value)!=raw:raise InvalidInput('Shared-input JSON is not canonical')
+    return value
+
+
+def read_rows(root, manifest, name, *, start_inclusive=None, end_exclusive=None, date_field=None):
+    folder,entry=_member(root,manifest,name)
+    if entry.get('format')!='jsonl_gzip' or type(entry.get('chunks')) is not list:
+        raise InvalidInput('Shared-input row format differs')
+    if date_field is not None and entry.get('date_field')!=date_field:
+        raise InvalidInput('Shared-input date selector differs')
+    expression=(re.compile(rb'"'+re.escape(date_field.encode('ascii'))+rb'":"(\d{4}-\d{2}-\d{2})"')
+                if date_field is not None else None)
+    total=0
+    for chunk in entry['chunks']:
+        if date_field is not None:
+            if start_inclusive is not None and chunk['date_end']<start_inclusive:continue
+            if end_exclusive is not None and chunk['date_start']>=end_exclusive:continue
+        compressed=_bytes(root,folder,chunk,MAX_ROW_BYTES+CHUNK_BYTES)
+        decoder=zlib.decompressobj(16+zlib.MAX_WBITS)
+        raw=decoder.decompress(compressed,MAX_ROW_BYTES+CHUNK_BYTES+1)
+        if (len(raw)>MAX_ROW_BYTES+CHUNK_BYTES or not decoder.eof or decoder.unused_data
+                or decoder.unconsumed_tail or len(raw)!=chunk.get('raw_bytes')):
+            raise InvalidInput('Shared-input decompression bound or size differs')
+        lines=raw.splitlines()
+        if len(lines)!=chunk.get('rows'):raise InvalidInput('Shared-input row count differs')
+        total+=len(lines)
+        for line in lines:
+            # Date selection precedes value decoding, preserving the existing
+            # P1/P2 rule even when a boundary bisects a compressed chunk.
+            if expression is not None:
+                matches=expression.findall(line)
+                if len(matches)!=1:raise InvalidInput('Shared-input row date is ambiguous')
+                when=matches[0].decode('ascii')
+                if start_inclusive is not None and when<start_inclusive:continue
+                if end_exclusive is not None and when>=end_exclusive:continue
+            value=_json(line)
+            if canonical_bytes(value)!=line:raise InvalidInput('Shared-input row is not canonical')
+            if date_field is not None:
+                if value.get(date_field)!=when:raise InvalidInput('Shared-input row date differs')
+            yield value
+    if date_field is None and total!=entry.get('row_count'):
+        raise InvalidInput('Shared-input member total count differs')
+    if open_artifact(root,manifest['descriptor'])!=manifest:
+        raise InvalidInput('Shared input changed before read acceptance')

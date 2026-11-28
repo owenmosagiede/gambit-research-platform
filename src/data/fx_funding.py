@@ -130,8 +130,22 @@ def install(root, bis_raw, sora_raw):
     return reference(snapshot)
 
 def load(root,binding):
+    from data.shared_inputs import configured,current
+    active=current(root)
+    if active is not None and configured(root):
+        from data.shared_inputs.funding import read
+        return read(root,binding,active.implementation)
     from data.verified_inputs import memo
     return memo(root,'fx_benchmark_funding',binding,lambda:_load(root,binding))
+
+def load_prepared(root,binding,*,currencies=None,end_exclusive=None):
+    """Explicit bounded shared read; never invokes the primary-capture verifier."""
+    from data.shared_inputs import configured,current,InvalidInput
+    active=current(root)
+    if active is None or not configured(root):
+        raise InvalidInput('Prepared funding reads require an active shared-input context')
+    from data.shared_inputs.funding import read
+    return read(root,binding,active.implementation,currencies=currencies,end_exclusive=end_exclusive)
 
 def _load(root,binding):
     normalize_reference(binding);store=FeatureStore(root);snapshot=store.resolve(binding)

@@ -4,7 +4,7 @@
 Installed with release_bundle.py in /opt/gambit/release-control, independently
 of the application. Plan is read-only. Apply requires the reviewed plan hash.
 """
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
 from datetime import datetime, timezone
 import argparse
 import fcntl
@@ -230,7 +230,38 @@ def restore(machine, folder, record):
             machine.write(path, data)
 
 
+@contextmanager
+def preparation_quiescent(machine):
+    """A publisher cannot read half-installed code or race a source release."""
+    shared = machine.root.parent / 'shared-inputs'
+    if shared.is_symlink(): raise RuntimeError('Unsafe shared-input directory')
+    if not shared.exists():
+        yield
+        return
+    unit = 'gambit-input-preparer.service'
+    original = machine.status(unit)
+    if original not in {'active', 'inactive', 'failed'}:
+        raise RuntimeError('Shared-input publisher is transitioning')
+    try:
+        if original == 'active': machine.stop(unit)
+        if machine.status(unit) not in {'inactive', 'failed'}:
+            raise RuntimeError('Shared-input publisher did not drain')
+        publication = shared / 'state' / 'publisher.lock'
+        if not publication.is_file() or publication.is_symlink():
+            raise RuntimeError('Shared-input publisher lock is missing or unsafe')
+        with ExitStack() as locks:
+            guard(locks, publication)
+            yield
+    finally:
+        if original == 'active': machine.start(unit)
+
+
 def apply(machine, manifest, files, expected_plan):
+    with preparation_quiescent(machine):
+        return _apply(machine, manifest, files, expected_plan)
+
+
+def _apply(machine, manifest, files, expected_plan):
     machine.state.mkdir(parents=True, exist_ok=True)
     with ExitStack() as outer:
         guard(outer, machine.state/'control.lock'); guard(outer, machine.backup/'backup.lock')
@@ -308,6 +339,11 @@ def apply(machine, manifest, files, expected_plan):
 
 
 def rollback(machine, release_id):
+    with preparation_quiescent(machine):
+        return _rollback(machine, release_id)
+
+
+def _rollback(machine, release_id):
     if '/' in release_id or '..' in release_id: raise ValueError('Invalid release ID')
     folder = machine.state/release_id
     with ExitStack() as outer:
