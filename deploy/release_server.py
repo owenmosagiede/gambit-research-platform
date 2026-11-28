@@ -21,6 +21,8 @@ import uuid
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]/'tools'))
 from release_bundle import verify, sha, canonical
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from backup_state import select_backup
 
 ROOT = Path('/srv/gambit/research_platform')
 STATE = Path('/var/lib/gambit-releases')
@@ -149,9 +151,8 @@ class Machine:
         if self.queue(): raise RuntimeError('Queued or running research exists; no code was changed')
 
     def backup_ready(self):
-        record = json.loads((self.backup/'status.json').read_text())
-        age = time.time()-datetime.fromisoformat(record['finished_at']).timestamp()
-        if record['status'] != 'succeeded' or not record.get('snapshot_id') or not 0 <= age <= 36*3600:
+        state = select_backup(self.backup/'status.json', now=time.time())
+        if not state['recovery_eligible']:
             raise RuntimeError('A successful backup within 36 hours is required')
 
     def status(self, unit):

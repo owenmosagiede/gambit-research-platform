@@ -359,7 +359,8 @@ class ResearchJobs:
             # research-writer; acceptance never runs a builder or reads labels.
             job.update(status='waiting_for_inputs',stage='checking_input_readiness',
                 message='Accepted. Checking whether shared research inputs are ready.',
-                shared_inputs_wait={'phase':'P1','horizons':list(horizons),'receipt':None})
+                shared_inputs_wait={'phase':'P2' if original.get('p2_followup') else 'P1',
+                    'horizons':list(horizons),'receipt':None})
         job=self._save(job, verified_tail=(-1, None))
         if job['status']=='waiting_for_inputs':self._remember_input_wait(job)
         return job
@@ -663,10 +664,14 @@ class ResearchJobs:
                     if reason:
                         state={'state':'invalid','blockers':[reason]}
                     else:
-                        receipt=input_preparation.request(self.root,original['frozen_plan'],
-                            original['implementation'],phase=waiting['phase'],
-                            horizons=waiting['horizons'],request_id=rid)
-                        state=input_preparation.status(self.root,receipt)
+                        try:
+                            receipt=input_preparation.request(self.root,original['frozen_plan'],
+                                implementation(),phase=waiting['phase'],
+                                horizons=waiting['horizons'],request_id=rid)
+                            state=input_preparation.status(self.root,receipt)
+                        except (ResearchError,OSError,KeyError,TypeError) as error:
+                            state={'state':'invalid','blockers':getattr(error,'blockers',None) or [
+                                {'code':'SHARED_INPUT_REQUEST_FAILED','message':str(error)[:600]}]}
                 else:state=input_preparation.status(self.root,receipt)
                 if state['state']=='pending':
                     if waiting.get('receipt') is not None:continue
@@ -884,7 +889,8 @@ class ResearchJobs:
                 except Exception:logging.getLogger(__name__).exception('Could not record attempt performance')
 
     def _execute(self,rid):
-        plan=None;input_phase='P1';input_admission=None
+        from data.shared_inputs import configured
+        plan=None;input_phase='P1';input_admission=None;followup_read=None
         try:
             # Internal/direct invocation must also preserve terminal requests.
             with lock(self.root,'research-writer'):
@@ -916,10 +922,14 @@ class ResearchJobs:
             if execution_approval:
                 verify_committed_closure(self.store,execution_approval,submission,plan)
                 record_execution(self.root,execution_approval,submission,actual,previous['attempt_id'])
-            self._update(rid,mode=plan['mode'],plan=ref(planrecord),status='preparing',stage='P1 preparation',message='Preparing only required discovery Feature coverage.')
+            followup=submission.get('p2_followup')
+            self._update(rid,mode=plan['mode'],plan=ref(planrecord),status='preparing',
+                stage='P2 preflight' if followup else 'P1 preparation',
+                message=('Verifying original discovery evidence for validation-only continuation.'
+                    if followup else 'Preparing only required discovery Feature coverage.'))
             def progress(*args,**kwargs):self._check(rid)
             horizons=plan.get('horizons',HORIZONS)
-            self._require_shared_inputs(rid,plan,'P1',horizons)
+            if not followup:self._require_shared_inputs(rid,plan,'P1',horizons)
             prepared_periods={}
             def prepare(phase,horizon,admission=None):
                 nonlocal input_phase,input_admission
@@ -943,7 +953,6 @@ class ResearchJobs:
                 return
             from research.direction import discovery_binding, verify_followup, verify_no_prior_p2
             direction_policy = plan['intent']['expected_direction']
-            followup = submission.get('p2_followup')
             if followup:
                 if direction_policy != DISCOVERY_DIRECTION:
                     raise ResearchError('P2 follow-up requires its pinned discovery-selected implementation')
@@ -953,6 +962,11 @@ class ResearchJobs:
                 saved = verify_followup(self, submission, plan, verify_artifacts=True)
                 committed_followups = verify_no_prior_p2(self, submission, plan, saved)
                 horizons = tuple(saved)
+                if configured(self.root):
+                    from runtime.input_preparation import followup_authorization,_begin_followup_read
+                    authorization=followup_authorization(submission,previous,plan,actual,saved)
+                    self._update(rid,shared_followup_authorization=authorization)
+                    followup_read=_begin_followup_read(self.root,rid,authorization)
             else:
                 saved = {}
                 committed_followups = {}
@@ -977,8 +991,8 @@ class ResearchJobs:
                 if 'feature_application' in plan:
                     relation['feature_application']=plan['feature_application']
                 relationship=self.store.put('relationship',relation,relation)
-                from data.shared_inputs import configured
-                saved_result=self._saved_phase_result(rid,relationship,'P1') if configured(self.root) else None
+                saved_result=(self._saved_phase_result(rid,relationship,'P1')
+                    if configured(self.root) and execution_approval is None else None)
                 p1=(saved_result['trial'] if saved_result else
                     committed_trial(self.store,execution_approval,submission,plan,'P1',horizon,relationship))
                 if p1 is None:
@@ -1029,7 +1043,8 @@ class ResearchJobs:
                 for horizon,relationship,p1,admission,effect,direction_binding in pending:
                     self._check(rid);self._update(rid,status='p2',stage='P2',message=f'P2 {plan["mode"]}: {horizon} scheduled weekdays.')
                     self._horizon(rid,horizon,p2_status='running')
-                    saved_result=self._saved_phase_result(rid,relationship,'P2') if configured(self.root) else None
+                    saved_result=(self._saved_phase_result(rid,relationship,'P2')
+                        if configured(self.root) and execution_approval is None else None)
                     p2 = saved_result['trial'] if saved_result else committed_followups.get(horizon)
                     if p2 is None:
                         p2=committed_trial(self.store,execution_approval,submission,plan,'P2',horizon,relationship,
@@ -1082,3 +1097,7 @@ class ResearchJobs:
             else:
                 self._update(rid,status='failed',stage='failed',message='Execution failed; committed evidence is retained and can be reconciled on resume.',
                     blockers=[{'code':'EXECUTION_ERROR','message':str(exc)[:600]}])
+        finally:
+            if followup_read is not None:
+                from runtime.input_preparation import _end_followup_read
+                _end_followup_read(followup_read)

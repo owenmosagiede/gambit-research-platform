@@ -94,6 +94,35 @@ def atomic_json(path, value):
         if os.path.exists(temporary): os.unlink(temporary)
 
 
+def archive_terminal_attempt():
+    """Retain the exact previous terminal status before a new attempt starts."""
+    source = STATE / 'status.json'
+    if source.is_symlink(): raise RuntimeError('Unsafe previous backup status')
+    if not source.exists(): return
+    if not source.is_file() or source.stat().st_size > 64 * 1024:
+        raise RuntimeError('Invalid previous backup status')
+    raw = source.read_bytes()
+    if json.loads(raw).get('status') not in ('succeeded', 'failed'): return
+    folder = STATE / 'attempts'
+    if folder.is_symlink(): raise RuntimeError('Unsafe backup attempt history')
+    folder.mkdir(exist_ok=True, mode=0o700)
+    target = folder / (hashlib.sha256(raw).hexdigest() + '.json')
+    fd, temporary = tempfile.mkstemp(dir=folder, prefix='.attempt-')
+    try:
+        with os.fdopen(fd, 'wb') as stream:
+            stream.write(raw); stream.flush(); os.fsync(stream.fileno())
+            os.fchmod(stream.fileno(), 0o400)
+        try: os.link(temporary, target)
+        except FileExistsError:
+            if target.is_symlink() or not target.is_file() or target.read_bytes() != raw:
+                raise RuntimeError('Conflicting immutable backup attempt history') from None
+        descriptor = os.open(folder, os.O_RDONLY)
+        try: os.fsync(descriptor)
+        finally: os.close(descriptor)
+    finally:
+        if os.path.exists(temporary): os.unlink(temporary)
+
+
 def digest(path):
     before = path.stat()
     value = hashlib.sha256()
@@ -471,6 +500,7 @@ def run_backup():
     STATE.mkdir(parents=True, exist_ok=True, mode=0o700)
     with (STATE / 'backup.lock').open('a+b') as guard:
         fcntl.flock(guard, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        archive_terminal_attempt()
         status = {'started_at': now(), 'status': 'staging'}
         atomic_json(STATE / 'status.json', status)
         try:
@@ -495,6 +525,7 @@ def run_backup():
             status.update(status='uploading', phase='encrypted_upload', phase_started_at=now(),
                           staged_files=manifest['file_count'], staged_bytes=manifest['bytes'])
             atomic_json(STATE / 'status.json', status)
+            captured_at = now()
             output = restic('backup', '--json', '--tag', 'gambit-production', str(STAGE))
             summary = next(json.loads(line) for line in output.splitlines() if json.loads(line).get('message_type') == 'summary')
             snapshot = summary['snapshot_id']
@@ -504,14 +535,16 @@ def run_backup():
             restic('forget', '--tag', 'gambit-production', '--path', str(STAGE), '--keep-daily', '7', '--keep-weekly', '4', '--prune')
             progress('repository_integrity_check')
             restic('check')
-            status.update(status='succeeded', phase='complete', finished_at=now(), snapshot_id=snapshot)
+            status.update(status='succeeded', phase='complete', finished_at=now(), snapshot_id=snapshot,
+                          captured_at=captured_at)
             atomic_json(STATE / 'status.json', status)
-            print(json.dumps(status))
+            atomic_json(STATE / 'last-successful.json', status)
         except Exception as error:
             # Do not include subprocess output/environment: it may contain secrets.
             status.update(status='failed', finished_at=now(), error_type=type(error).__name__)
             atomic_json(STATE / 'status.json', status)
             raise
+        print(json.dumps(status))
 
 
 def restore_check(snapshot):

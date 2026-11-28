@@ -354,10 +354,10 @@ class CloudBackupTests(unittest.TestCase):
         self.assertFalse((self.output/'backup-manifest.json').exists())
 
     def run_backup_fixture(self, operator):
-        volume = self.base / 'volume'; root = volume / 'research_platform'; root.mkdir(parents=True)
+        volume = self.base / 'volume'; root = volume / 'research_platform'; root.mkdir(parents=True, exist_ok=True)
         (root / 'migration-manifest.json').write_text('{}')
         (root / 'history.json').write_text('immutable fixture history')
-        (volume / 'auth').mkdir(); configuration = self.base / 'configuration'; configuration.mkdir()
+        (volume / 'auth').mkdir(exist_ok=True); configuration = self.base / 'configuration'; configuration.mkdir(exist_ok=True)
         services = FakeServices(); state = self.base / 'state'
         with patch.object(backup, 'VOLUME', volume), patch.object(backup, 'STATE', state), \
              patch.object(backup, 'STAGE', self.base / 'staging'), patch.object(backup, 'CONFIGURATION', configuration), \
@@ -382,6 +382,68 @@ class CloudBackupTests(unittest.TestCase):
         self.assertEqual(status['status'], 'succeeded')
         self.assertEqual(status['phase'], 'complete')
         self.assertEqual(status['snapshot_id'], 'a' * 64)
+
+    def test_success_pointer_is_published_after_integrity_check_with_upload_capture_time(self):
+        clock = ['2026-11-28T01:00:00+00:00']; stage = backup.stage
+        def staged(*args, **kwargs):
+            result = stage(*args, **kwargs)
+            clock[0] = '2026-11-28T05:00:00+00:00'
+            return result
+        def operator(args, services, state):
+            self.assertFalse((state / 'last-successful.json').exists())
+            if args[0] == 'backup':
+                clock[0] = '2026-11-28T06:00:00+00:00'
+                return json.dumps({'message_type': 'summary', 'snapshot_id': 'a' * 64}) + '\n'
+            if args[0] == 'check': clock[0] = '2026-11-28T09:00:00+00:00'
+            return ''
+        with patch.object(backup, 'now', side_effect=lambda: clock[0]), patch.object(backup, 'stage', side_effect=staged):
+            status, _ = self.run_backup_fixture(operator)
+        saved = json.loads((self.base / 'state/last-successful.json').read_bytes())
+        self.assertEqual(saved, dict(status, captured_at='2026-11-28T05:00:00+00:00'))
+        self.assertEqual(status['captured_at'], saved['captured_at'])
+        self.assertEqual(status['started_at'], '2026-11-28T01:00:00+00:00')
+        self.assertEqual(saved['finished_at'], '2026-11-28T09:00:00+00:00')
+
+    def test_later_failures_preserve_last_success_bytes_and_archive_exact_failed_history(self):
+        def success(args, services, state):
+            if args[0] == 'backup': return json.dumps({'message_type': 'summary', 'snapshot_id': 'a' * 64}) + '\n'
+            return ''
+        self.run_backup_fixture(success)
+        state = self.base / 'state'; previous_success = (state / 'last-successful.json').read_bytes()
+        previous_status = (state / 'status.json').read_bytes()
+        for command in ('unlock', 'backup', 'forget', 'check'):
+            with self.subTest(failing_command=command):
+                def failed(args, services, directory):
+                    self.assertEqual((directory / 'last-successful.json').read_bytes(), previous_success)
+                    if args[0] == command: raise RuntimeError('fixture ' + command + ' failure')
+                    if args[0] == 'backup': return json.dumps({'message_type': 'summary', 'snapshot_id': 'b' * 64}) + '\n'
+                    return ''
+                with self.assertRaisesRegex(RuntimeError, 'fixture ' + command + ' failure'):
+                    self.run_backup_fixture(failed)
+                self.assertEqual((state / 'last-successful.json').read_bytes(), previous_success)
+                archived = state / 'attempts' / (backup.hashlib.sha256(previous_status).hexdigest() + '.json')
+                self.assertEqual(archived.read_bytes(), previous_status)
+                current = (state / 'status.json').read_bytes()
+                self.assertEqual(json.loads(current)['status'], 'failed')
+                self.assertEqual(json.loads(current)['error_type'], 'RuntimeError')
+                previous_status = current
+
+    def test_archived_terminal_attempt_keeps_original_bytes_and_never_overwrites_a_collision(self):
+        state = self.base / 'state'; state.mkdir()
+        raw = b'{ "status": "failed", "finished_at": "2026-11-28T03:00:00+00:00", "error_type": "TimeoutError" }\n'
+        (state / 'status.json').write_bytes(raw)
+        with patch.object(backup, 'STATE', state):
+            backup.archive_terminal_attempt()
+            target = state / 'attempts' / (backup.hashlib.sha256(raw).hexdigest() + '.json')
+            original = target.stat()
+            backup.archive_terminal_attempt()
+            self.assertEqual(target.read_bytes(), raw)
+            self.assertEqual(target.stat().st_mtime_ns, original.st_mtime_ns)
+            self.assertEqual(target.stat().st_mode & 0o777, 0o400)
+            target.chmod(0o600); target.write_bytes(b'unexpected history')
+            with self.assertRaisesRegex(RuntimeError, 'Conflicting immutable'):
+                backup.archive_terminal_attempt()
+        self.assertEqual((state / 'status.json').read_bytes(), raw)
 
     def test_retention_failure_preserves_uploaded_snapshot_without_claiming_success(self):
         def operator(args, services, state):

@@ -15,6 +15,8 @@ ROOT = Path(__file__).resolve().parents[1]
 SUITES = [
     'test_shared_input_store', 'test_shared_funding', 'test_shared_targets',
     'test_input_preparation', 'test_shared_input_runtime', 'test_shared_input_operations',
+    'test_shared_followup_inputs',
+    'test_backup_state',
     'test_shared_input_equivalence', 'test_shared_adapter_equivalence', 'test_shared_input_review',
     'test_fx_carry',
     'test_panel_import',

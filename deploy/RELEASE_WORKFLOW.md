@@ -66,6 +66,16 @@ stops the idle worker. It holds all writer/executor locks during file replacemen
 No forced termination is used. Original changed code is saved with checksums,
 then services restart and health is checked. Runtime Python remains unchanged.
 
+Recovery eligibility uses `last-successful.json` and its original `captured_at`.
+The latest attempt stays in `status.json`; terminal attempts are retained in an
+immutable history before a later run replaces that latest-attempt view. A failed
+attempt does not invalidate an earlier verified recovery point or renew its age.
+Installing the selector, its health projection and an independently verified
+recovered-success pointer is a separate reviewed operations migration. Check
+off-site presence, integrity and recovery coverage before using an earlier point.
+Any configuration/authentication supplement must retain the base snapshot's
+original 36-hour expiry. The normal backup lock still excludes active backups.
+
 After restart, the controller allows up to ten minutes for the worker's initial
 queue verification and the public health endpoint to become healthy. It refreshes
 the private health oneshot at most once every ten seconds to avoid systemd's start

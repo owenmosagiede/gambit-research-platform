@@ -5,6 +5,7 @@ The separate publisher builds artifacts and publishes preparation status only.
 P2 authority always comes from the requesting job's original saved P1 evidence.
 """
 from contextlib import contextmanager
+from contextvars import ContextVar
 from copy import deepcopy
 from datetime import datetime, timezone
 from pathlib import Path
@@ -19,6 +20,7 @@ from research.schedule import period_for
 from research.store import ResearchStore, read_json
 
 SCHEMA = 'gambit_input_preparation_v1'
+_FOLLOWUP_READ_AUTH = ContextVar('shared_followup_read_authorization',default=None)
 
 
 def _now():
@@ -113,6 +115,9 @@ def validate_admission(root, plan, horizon, *, requirement_kind, request_id, adm
             raise ResearchError('P2 preparation token must be a record')
         if admission.get('plan_id') != plan['plan_id'] or horizon not in admission.get('admitted_horizons', []):
             raise ResearchError('P2 preparation token differs from its requesting plan/horizon')
+    if original.get('p2_followup'):
+        return _followup_admission(root,original,job,plan,horizon,
+                                   requirement_kind=requirement_kind,admission=admission)
     store = ResearchStore(root)
     paired = 'paired_returns' in plan
     families = ('price_return', 'total_return') if paired else ('price_return',)
@@ -186,6 +191,71 @@ def validate_admission(root, plan, horizon, *, requirement_kind, request_id, adm
                 'horizon': horizon, 'authorizing_target_family': family,
                 'relationship': ref(relationship), **direction}
     raise ResearchError('The requesting job has no eligible P1 admission for these P2 inputs')
+
+
+def followup_authorization(original, job, plan, actual, saved):
+    """Attempt-bound worker precheck, recorded before its own P2 access intent."""
+    return {'attempt_id': job['attempt_id'], 'submission_sha256': original['record_sha256'],
+            'plan_id': plan['plan_id'], 'implementation_sha256': digest(actual),
+            'followup_sha256': digest(original['p2_followup']),
+            'discovery': {str(h): {'relationship': ref(row[0]), 'p1': ref(row[1]),
+                                  'admission': ref(row[2]), 'skipped': ref(row[3])}
+                          for h,row in saved.items()}}
+
+
+def _begin_followup_read(root, request_id, authorization):
+    return _FOLLOWUP_READ_AUTH.set((str(Path(root).resolve()),request_id,authorization))
+
+
+def _end_followup_read(token):
+    _FOLLOWUP_READ_AUTH.reset(token)
+
+
+def _followup_admission(root, original, job, plan, horizon, *, requirement_kind, admission):
+    """Reuse the unchanged parent authority; never manufacture a child P1."""
+    from data.shared_inputs import current
+    from research.direction import discovery_binding, verify_followup, verify_no_prior_p2
+    from runtime.execution_compatibility import authorize_execution
+    from runtime.research_jobs import ResearchJobs, implementation
+    if ('paired_returns' in plan or plan['intent']['expected_direction'] != DISCOVERY_DIRECTION
+            or requirement_kind != 'spot_target_phase'):
+        raise ResearchError('P2-only follow-up requires its original unpaired discovery-selected inputs')
+    actual=implementation()
+    authorize_execution(root,original,actual)
+    reader=ResearchJobs(root)
+    # A coordinator may publish the wait receipt while the external preparer
+    # checks this request. Verify the fresh chain rather than freezing a stale
+    # operational head; immutable intent and the parent bindings must match.
+    job=reader._read_job(original['request_id'])
+    if job is None or reader._submission(original['request_id']) != original:
+        raise ResearchError('Follow-up requester changed during admission verification')
+    saved=verify_followup(reader,original,plan,verify_artifacts=True)
+    if horizon not in saved:
+        raise ResearchError('P2 horizon is not one of this follow-up\'s pinned skipped decisions')
+    binding=current(root)
+    authorization=followup_authorization(original,job,plan,actual,saved)
+    checked=(binding is not None and binding.role=='consumer'
+             and binding.request_id==original['request_id'] and binding.implementation==actual
+             and job['status'] in ('preparing','p2') and not job.get('cancel_requested')
+             and job.get('shared_followup_authorization')==authorization
+             and _FOLLOWUP_READ_AUTH.get()==(str(Path(root).resolve()),original['request_id'],authorization))
+    # A worker already checked before recording its own access intent. Repeating
+    # that check mid-read would mistake its legitimate in-flight access for an
+    # earlier experiment. Publishers and new attempts must always check afresh.
+    if not checked:verify_no_prior_p2(reader,original,plan,saved)
+    relationship,p1,decision,skipped=saved[horizon]
+    direction=discovery_binding(p1,decision,skipped=skipped)
+    token_direction=(admission or {}).get('directions_by_horizon',{}).get(str(horizon))
+    if token_direction is None:token_direction=(admission or {}).get('direction')
+    if ((admission or {}).get('target_family','price_return') != 'price_return'
+            or token_direction is not None and token_direction != direction['direction']):
+        raise ResearchError('Follow-up token differs from its original admitted P1 direction')
+    return {'request_id':original['request_id'],'submission_sha256':original['record_sha256'],
+            'parent_request_id':original['p2_followup']['parent_request_id'],
+            'parent_submission_sha256':original['p2_followup']['parent_submission_sha256'],
+            'plan_id':plan['plan_id'],'phase':'P2','period':period_for(plan,'P2',horizon),
+            'horizon':horizon,'authorizing_target_family':'price_return',
+            'relationship':ref(relationship),**direction}
 
 
 def _descriptor(requirement, implementation):
