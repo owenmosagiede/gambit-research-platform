@@ -19,7 +19,7 @@ MAX_JOBS = 10_000
 MAX_RECORD_BYTES = 256 * 1024
 MAX_TOTAL_BYTES = 64 * 1024 * 1024
 MAX_SECONDS = 4.0
-STATES = {'queued', 'resolving', 'preparing', 'p1', 'p2', 'blocked', 'failed', 'cancelled', 'succeeded'}
+STATES = {'queued', 'resolving', 'preparing', 'p1', 'p2', 'waiting_for_inputs', 'blocked', 'failed', 'cancelled', 'succeeded'}
 
 
 class Counter:
@@ -82,7 +82,7 @@ def _capture(root, *, now, records):
             before = inventory()
             for rid in list(records):
                 if rid not in before: del records[rid]
-            queued = completed = used = 0
+            queued = completed = waiting_inputs = used = 0
 
             def document(path):
                 nonlocal used
@@ -130,6 +130,7 @@ def _capture(root, *, now, records):
                                     'event_signature': event_signature, 'checked': time.monotonic(),
                                     'status': status, 'updated': updated}
                 queued += status == 'queued'
+                waiting_inputs += status == 'waiting_for_inputs'
                 completed += status == 'succeeded' and start <= updated <= observed
             if _path(root, 'storage/catalog/operations/jobs') != directory or inventory() != before:
                 raise DocumentChanged('Job inventory advanced during capture')
@@ -137,6 +138,7 @@ def _capture(root, *, now, records):
             return {'schema_version': 'research_metrics_v1', 'observed_at': observed.isoformat(),
                     'window_start': start.isoformat(), 'window_end': observed.isoformat(),
                     'queued': queued, 'completed_last_hour': completed,
+                    'waiting_for_inputs': waiting_inputs,
                     'counting_unit': 'canonical_research_jobs', 'jobs_observed': len(before)}
         except (DocumentChanged, FileNotFoundError):
             if not directory.is_dir():

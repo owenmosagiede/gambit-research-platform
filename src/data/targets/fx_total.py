@@ -209,6 +209,11 @@ def materialize(root,spot_materialization,funding_snapshot):
     return {'definition':reference(definition),'materialization':reference(manifest)}
 
 def read(root,identifier,*,period=None,spot_rows=None):
+    from data.shared_inputs import current
+    shared = current(root)
+    if shared is not None and shared.role == 'consumer':
+        from data.shared_inputs.targets import read_total_identifier
+        return read_total_identifier(root, identifier, period=period, spot_rows=spot_rows)
     from .store import TargetStore,materialization_path
     from .service import read_materialization as read_spot
     store=TargetStore(root);manifest=validate_manifest(strict_json(stable_read(store.path(materialization_path(identifier)))))
@@ -220,7 +225,15 @@ def read(root,identifier,*,period=None,spot_rows=None):
         if _definition(source['definition'],manifest['funding_model'])!=definition:
             raise ValueError('Modelled Target definition differs from the frozen spot definition')
     elif spot_rows is None:raise ValueError('Phase reads require verified phase-only spot operands')
-    snapshot,rates=funding.load(root,manifest['funding_snapshot'])
+    if shared is not None and shared.role == 'producer' and period is not None:
+        pair = definition['body']['instrument_id']
+        # Only the financed currencies and SORA's successor-date witness are
+        # needed. The persisted funding verifier already checked all captures.
+        currencies = sorted({pair[:3], pair[3:], 'SGD'})
+        snapshot,rates=funding.load_prepared(root,manifest['funding_snapshot'],
+            currencies=currencies,end_exclusive=period['end_exclusive'])
+    else:
+        snapshot,rates=funding.load(root,manifest['funding_snapshot'])
     if period:
         bounded={c:[r for r in values if r['date']<period['end_exclusive']] for c,values in rates.items()}
         # Only the next fixing DATE is needed as an interval/calendar witness;

@@ -140,5 +140,19 @@ class ClosureTests(unittest.TestCase):
         altered['provenance']['horizons'][0]['trials'][0]['artifacts'][0]['scientific_key_sha256']='0'*64
         with self.assertRaisesRegex(ValueError,'artifact derivation'):validate_capture(altered)
 
+    def test_active_horizon_capture_is_complete_without_retired_horizons(self):
+        store,job,impl=fixture(self.root/'active','old')
+        active=deepcopy(job)
+        active['horizons']=[row for row in active['horizons'] if row['horizon']!=252]
+        active['results']=[binding for binding in active['results']
+                           if store.resolve('relationship',store.resolve('link',binding)['body']['relationship'])['body']['horizon']!=252]
+        captured=capture_closure(store,active,expected_implementation=impl)
+        self.assertEqual(captured['schema'],'research_benchmark_saved_closure_v2')
+        self.assertEqual([row['horizon'] for row in captured['scientific']['branches']['price_return']['horizons']],
+                         [1,7,21,63])
+        missing=deepcopy(active);missing['results'].pop()
+        with self.assertRaisesRegex(ValueError,'horizon population'):
+            capture_closure(store,missing,expected_implementation=impl)
+
 
 if __name__=='__main__':unittest.main()

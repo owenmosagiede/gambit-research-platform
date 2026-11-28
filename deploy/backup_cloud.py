@@ -15,14 +15,17 @@ from pathlib import Path
 import shutil
 import signal
 import sqlite3
+import stat
 import subprocess
 import tempfile
+import uuid
 
 VOLUME = Path('/srv/gambit')
 STATE = Path('/var/lib/gambit-backup')
 STAGE = STATE / 'staging/current'
 CONFIGURATION = Path('/etc/gambit')
 UNITS = ('gambit-worker.service', 'gambit-web.service')
+PREPARER_UNIT = 'gambit-input-preparer.service'
 LOCKS = ('research-worker-service', 'research-executor', 'research-writer')
 MAX_QUIESCENT_SECONDS = 30 * 60
 
@@ -31,7 +34,7 @@ class SourceChanged(RuntimeError):
     pass
 
 
-def tree(root, *, omit=False, volatile=False):
+def tree(root, *, omit=False, volatile=False, metadata=False):
     """Stream directory entries without retaining a complete Path inventory."""
     root = Path(root)
     def visit(directory):
@@ -40,15 +43,21 @@ def tree(root, *, omit=False, volatile=False):
                 for entry in entries:
                     path = Path(entry.path)
                     if omit and omitted(path.relative_to(root)): continue
-                    yield path
-                    if entry.is_dir(follow_symlinks=False): yield from visit(path)
+                    try:
+                        info = entry.stat(follow_symlinks=False) if metadata else None
+                    except FileNotFoundError:
+                        if volatile: continue
+                        raise
+                    yield (path, info) if metadata else path
+                    is_directory = stat.S_ISDIR(info.st_mode) if metadata else entry.is_dir(follow_symlinks=False)
+                    if is_directory: yield from visit(path)
         except FileNotFoundError:
             if not volatile: raise
     yield from visit(root)
 
 
-def signature(path):
-    value = path.stat()
+def signature(path, value=None):
+    value = path.lstat() if value is None else value
     return json.dumps([value.st_dev, value.st_ino, value.st_size, value.st_mtime_ns,
                        value.st_ctime_ns, value.st_mode], separators=(',', ':'))
 
@@ -85,6 +94,35 @@ def atomic_json(path, value):
         if os.path.exists(temporary): os.unlink(temporary)
 
 
+def archive_terminal_attempt():
+    """Retain the exact previous terminal status before a new attempt starts."""
+    source = STATE / 'status.json'
+    if source.is_symlink(): raise RuntimeError('Unsafe previous backup status')
+    if not source.exists(): return
+    if not source.is_file() or source.stat().st_size > 64 * 1024:
+        raise RuntimeError('Invalid previous backup status')
+    raw = source.read_bytes()
+    if json.loads(raw).get('status') not in ('succeeded', 'failed'): return
+    folder = STATE / 'attempts'
+    if folder.is_symlink(): raise RuntimeError('Unsafe backup attempt history')
+    folder.mkdir(exist_ok=True, mode=0o700)
+    target = folder / (hashlib.sha256(raw).hexdigest() + '.json')
+    fd, temporary = tempfile.mkstemp(dir=folder, prefix='.attempt-')
+    try:
+        with os.fdopen(fd, 'wb') as stream:
+            stream.write(raw); stream.flush(); os.fsync(stream.fileno())
+            os.fchmod(stream.fileno(), 0o400)
+        try: os.link(temporary, target)
+        except FileExistsError:
+            if target.is_symlink() or not target.is_file() or target.read_bytes() != raw:
+                raise RuntimeError('Conflicting immutable backup attempt history') from None
+        descriptor = os.open(folder, os.O_RDONLY)
+        try: os.fsync(descriptor)
+        finally: os.close(descriptor)
+    finally:
+        if os.path.exists(temporary): os.unlink(temporary)
+
+
 def digest(path):
     before = path.stat()
     value = hashlib.sha256()
@@ -105,31 +143,47 @@ def omitted(path):
             or path.name in {'worker_service.json', '.DS_Store'})
 
 
-def copy_tree(source, destination, *, index=None, label='', reconcile=False):
+def copy_tree(source, destination, *, index=None, label='', reconcile=False, discarded=None):
     source = Path(source)
-    if source.is_symlink() or not source.is_dir():
+    source_info = source.lstat()
+    if not stat.S_ISDIR(source_info.st_mode):
         raise RuntimeError('Backup source must be an ordinary directory: ' + str(source))
     destination.mkdir(parents=True, exist_ok=reconcile, mode=0o700)
-    for path in tree(source, omit=True, volatile=index is not None and not reconcile):
+    for path, info in tree(source, omit=True, volatile=index is not None and not reconcile, metadata=True):
         relative = path.relative_to(source)
-        if path.is_symlink(): raise RuntimeError('Backup refuses symlinks: ' + str(path))
+        if stat.S_ISLNK(info.st_mode): raise RuntimeError('Backup refuses symlinks: ' + str(path))
         target = destination / relative
-        if target.is_symlink(): raise RuntimeError('Symlink in staged backup')
-        if reconcile and target.exists() and target.is_dir() != path.is_dir():
-            if target.is_dir(): shutil.rmtree(target)
+        try: target_info = target.lstat()
+        except FileNotFoundError: target_info = None
+        if target_info is not None and stat.S_ISLNK(target_info.st_mode):
+            raise RuntimeError('Symlink in staged backup')
+        source_directory = stat.S_ISDIR(info.st_mode)
+        source_file = stat.S_ISREG(info.st_mode)
+        if not source_directory and not source_file:
+            raise RuntimeError('Backup refuses special files: ' + str(path))
+        if target_info is not None and not (stat.S_ISDIR(target_info.st_mode) or stat.S_ISREG(target_info.st_mode)):
+            raise RuntimeError('Special file in staged backup')
+        if reconcile and target_info is not None and stat.S_ISDIR(target_info.st_mode) != source_directory:
+            if discarded is not None:
+                # Removing a large stale subtree is disposable staging work.
+                # Move it out of the snapshot now; delete it after services run.
+                discarded = Path(discarded); discarded.mkdir(exist_ok=True, mode=0o700)
+                os.rename(target, discarded / uuid.uuid4().hex)
+            elif stat.S_ISDIR(target_info.st_mode): shutil.rmtree(target)
             else: target.unlink()
-        if path.is_dir():
-            target.mkdir(exist_ok=True, mode=path.stat().st_mode & 0o777)
-        elif path.is_file():
+            target_info = None
+        if source_directory:
+            if target_info is None: target.mkdir(mode=info.st_mode & 0o777)
+        elif source_file:
             key = (Path(label) / relative).as_posix()
             try:
-                current = signature(path)
+                current = signature(path, info)
                 previous = index.execute('select signature from files where path=?', (key,)).fetchone() if index is not None else None
                 # SQLite SHM uses mmap; repeated writes to already dirty pages
                 # need not refresh timestamps. Recopy databases and sidecars
                 # under quiescence rather than treating their stat as a proof.
                 database = label == 'auth' or path.suffix in {'.db', '.sqlite', '.sqlite3'} or path.name.endswith(('-wal', '-shm'))
-                if reconcile and not database and previous == (current,) and target.is_file():
+                if reconcile and not database and previous == (current,) and target_info is not None and stat.S_ISREG(target_info.st_mode):
                     index.execute('update files set seen=1 where path=?', (key,))
                     continue
                 target.parent.mkdir(parents=True, exist_ok=True)
@@ -147,9 +201,17 @@ def copy_tree(source, destination, *, index=None, label='', reconcile=False):
                 # A live file can change during precopy. It is never accepted
                 # until recopy/reconciliation under the existing writer locks.
                 continue
-        else:
-            if path.exists(): raise RuntimeError('Backup refuses special files: ' + str(path))
-            if reconcile or index is None: raise FileNotFoundError(path)
+
+
+def prune_staged(destination, index):
+    """Remove only obsolete private-copy files after the source snapshot is fixed."""
+    for path, info in tree(destination, metadata=True):
+        if stat.S_ISLNK(info.st_mode): raise RuntimeError('Symlink in staged backup')
+        if stat.S_ISREG(info.st_mode) and not index.execute(
+                'select 1 from files where path=? and seen=1', (path.relative_to(destination).as_posix(),)).fetchone():
+            path.unlink()
+        elif not (stat.S_ISREG(info.st_mode) or stat.S_ISDIR(info.st_mode)):
+            raise RuntimeError('Special file in staged backup')
 
 
 def sqlite_checks(root):
@@ -324,13 +386,16 @@ class Services:
 
 @contextmanager
 def quiescent(root, services):
-    original = {unit: services.state(unit) for unit in UNITS}
+    shared = root.parent / 'shared-inputs'
+    if shared.is_symlink(): raise RuntimeError('Unsafe shared-input backup source')
+    units = (PREPARER_UNIT, *UNITS) if shared.is_dir() else UNITS
+    original = {unit: services.state(unit) for unit in units}
     if any(value not in {'active', 'inactive', 'failed'} for value in original.values()):
         raise RuntimeError('Service transition in progress; retry backup later')
     stopped = []
     try:
         # Drain while UI can still serve and accept durable queued submissions.
-        for unit in UNITS:
+        for unit in units:
             if original[unit] == 'active':
                 stopped.append(unit)
                 if hasattr(services, 'remember'): services.remember(stopped)
@@ -338,6 +403,13 @@ def quiescent(root, services):
             if services.state(unit) not in {'inactive', 'failed'}:
                 raise RuntimeError('Service did not stop: ' + unit)
         with ExitStack() as stack:
+            if shared.is_dir():
+                publication = shared / 'state' / 'publisher.lock'
+                if not publication.is_file() or publication.is_symlink():
+                    raise RuntimeError('Shared-input publisher lock is missing or unsafe')
+                stream = stack.enter_context(publication.open('a+b'))
+                try: fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except BlockingIOError as error: raise RuntimeError('Shared-input publisher still owns its lock') from error
             for name in LOCKS:
                 path = root / 'storage/catalog/operations' / (name + '.lock')
                 path.parent.mkdir(parents=True, exist_ok=True)
@@ -367,7 +439,7 @@ def recover_services():
     if not path.exists(): return
     value = json.loads(path.read_text())
     units = value['units']
-    if not isinstance(units, list) or any(u not in UNITS for u in units):
+    if not isinstance(units, list) or any(u not in (*UNITS, PREPARER_UNIT) for u in units):
         raise RuntimeError('Invalid backup service recovery journal')
     services = Services()
     for unit in reversed(units): services.start(unit)
@@ -394,14 +466,15 @@ def stage(sources, destination, services, progress=None):
                 with copy_deadline():
                     report('quiescent_reconciliation')
                     for label, source in sources.items():
-                        copy_tree(source, destination / label, index=index, label=label, reconcile=True)
-                    for path in tree(destination):
-                        if path.is_symlink(): raise RuntimeError('Symlink in staged backup')
-                        if path.is_file() and not index.execute('select 1 from files where path=? and seen=1', (path.relative_to(destination).as_posix(),)).fetchone():
-                            path.unlink()  # Disposable precopy only; never the authority.
+                        copy_tree(source, destination / label, index=index, label=label, reconcile=True,
+                                  discarded=Path(folder) / 'discarded')
                     index.commit()
             # All remaining reads are against the completed private copy. Source
             # writers and the website can run throughout SQLite/hash verification.
+            report('pruning_staged_copy_services_online')
+            prune_staged(destination, index)
+            discarded = Path(folder) / 'discarded'
+            if discarded.exists(): shutil.rmtree(discarded)
             report('verifying_staged_copy_services_online')
             return seal(destination, index)
         finally: index.close()
@@ -427,12 +500,16 @@ def run_backup():
     STATE.mkdir(parents=True, exist_ok=True, mode=0o700)
     with (STATE / 'backup.lock').open('a+b') as guard:
         fcntl.flock(guard, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        archive_terminal_attempt()
         status = {'started_at': now(), 'status': 'staging'}
         atomic_json(STATE / 'status.json', status)
         try:
             if STAGE.is_symlink(): raise RuntimeError('Unsafe staging directory')
             if STAGE.exists(): shutil.rmtree(STAGE)  # Disposable copy only; never the authority.
             sources = {'research_platform': root, 'auth': VOLUME / 'auth', 'configuration': CONFIGURATION}
+            shared = VOLUME / 'shared-inputs'
+            if shared.is_symlink(): raise RuntimeError('Unsafe shared-input backup source')
+            if shared.is_dir(): sources['shared_inputs'] = shared
             size = sum(p.stat().st_size for source in sources.values() for p in tree(source, omit=True)
                        if p.is_file() and not p.is_symlink())
             if shutil.disk_usage(STATE).free < size * 1.1 + 1024 ** 3:
@@ -448,6 +525,7 @@ def run_backup():
             status.update(status='uploading', phase='encrypted_upload', phase_started_at=now(),
                           staged_files=manifest['file_count'], staged_bytes=manifest['bytes'])
             atomic_json(STATE / 'status.json', status)
+            captured_at = now()
             output = restic('backup', '--json', '--tag', 'gambit-production', str(STAGE))
             summary = next(json.loads(line) for line in output.splitlines() if json.loads(line).get('message_type') == 'summary')
             snapshot = summary['snapshot_id']
@@ -457,14 +535,16 @@ def run_backup():
             restic('forget', '--tag', 'gambit-production', '--path', str(STAGE), '--keep-daily', '7', '--keep-weekly', '4', '--prune')
             progress('repository_integrity_check')
             restic('check')
-            status.update(status='succeeded', phase='complete', finished_at=now(), snapshot_id=snapshot)
+            status.update(status='succeeded', phase='complete', finished_at=now(), snapshot_id=snapshot,
+                          captured_at=captured_at)
             atomic_json(STATE / 'status.json', status)
-            print(json.dumps(status))
+            atomic_json(STATE / 'last-successful.json', status)
         except Exception as error:
             # Do not include subprocess output/environment: it may contain secrets.
             status.update(status='failed', finished_at=now(), error_type=type(error).__name__)
             atomic_json(STATE / 'status.json', status)
             raise
+        print(json.dumps(status))
 
 
 def restore_check(snapshot):

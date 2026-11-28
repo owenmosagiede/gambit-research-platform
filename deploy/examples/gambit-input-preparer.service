@@ -1,0 +1,38 @@
+[Unit]
+Description=Gambit shared-input preparation publisher
+After=network.target
+RequiresMountsFor=/srv/gambit
+ConditionPathIsMountPoint=/srv/gambit
+ConditionPathExists=/etc/gambit/shared-inputs-enabled
+StartLimitIntervalSec=600
+StartLimitBurst=3
+
+[Service]
+Type=simple
+User=gambit-input-preparer
+Group=gambit
+WorkingDirectory=/srv/gambit/research_platform
+Environment=PYTHONDONTWRITEBYTECODE=1
+Environment=PYTHONUNBUFFERED=1
+Environment=GAMBIT_SHARED_INPUTS_DIR=/srv/gambit/shared-inputs
+ExecStart=/opt/gambit/venv/bin/python -B tools/prepare_shared_inputs.py --root /srv/gambit/research_platform run --limit 1 --watch-seconds 2
+Restart=on-failure
+RestartSec=10
+KillSignal=SIGTERM
+TimeoutStopSec=infinity
+UMask=0027
+NoNewPrivileges=true
+PrivateTmp=true
+PrivateNetwork=true
+ProtectSystem=strict
+ProtectHome=true
+ReadOnlyPaths=/srv/gambit/research_platform /srv/gambit/shared-inputs/requests
+ReadWritePaths=/srv/gambit/shared-inputs
+CPUQuota=100%
+CPUWeight=50
+Nice=5
+MemoryHigh=1536M
+MemoryMax=1536M
+
+[Install]
+WantedBy=multi-user.target

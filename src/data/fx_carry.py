@@ -179,6 +179,13 @@ def calculate(root, family, pair, price_snapshot, funding_snapshot, inflation_ca
     if snapshot['body']['instrument_id'] != pair: raise ValueError('Carry prices belong to another pair')
     from data.verified_inputs import memo
     def rate_prefix():
+        from data.shared_inputs import configured,current
+        if configured(root) and current(root) is not None:
+            from data.fx_funding import load_prepared
+            _,all_rates=load_prepared(root,funding_snapshot,currencies=(pair[:3],pair[3:]),end_exclusive=end_exclusive)
+            # Carry's original prefix excludes every successor, including the
+            # date-only SGD calendar witness used by financed Target readers.
+            return {c:[r for r in values if r['date']<end_exclusive] for c,values in all_rates.items()}
         _, all_rates = funding_load(root, funding_snapshot)
         return {c: [r for r in all_rates[c] if r['date'] < end_exclusive] for c in (pair[:3], pair[3:])}
     rates = memo(root, 'fx_carry_rate_prefix', {'funding': funding_snapshot, 'pair': pair, 'end': end_exclusive}, rate_prefix)

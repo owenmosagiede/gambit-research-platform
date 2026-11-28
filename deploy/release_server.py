@@ -4,7 +4,7 @@
 Installed with release_bundle.py in /opt/gambit/release-control, independently
 of the application. Plan is read-only. Apply requires the reviewed plan hash.
 """
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
 from datetime import datetime, timezone
 import argparse
 import fcntl
@@ -21,6 +21,8 @@ import uuid
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]/'tools'))
 from release_bundle import verify, sha, canonical
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from backup_state import select_backup
 
 ROOT = Path('/srv/gambit/research_platform')
 STATE = Path('/var/lib/gambit-releases')
@@ -149,9 +151,8 @@ class Machine:
         if self.queue(): raise RuntimeError('Queued or running research exists; no code was changed')
 
     def backup_ready(self):
-        record = json.loads((self.backup/'status.json').read_text())
-        age = time.time()-datetime.fromisoformat(record['finished_at']).timestamp()
-        if record['status'] != 'succeeded' or not record.get('snapshot_id') or not 0 <= age <= 36*3600:
+        state = select_backup(self.backup/'status.json', now=time.time())
+        if not state['recovery_eligible']:
             raise RuntimeError('A successful backup within 36 hours is required')
 
     def status(self, unit):
@@ -230,10 +231,50 @@ def restore(machine, folder, record):
             machine.write(path, data)
 
 
-def apply(machine, manifest, files, expected_plan):
+@contextmanager
+def preparation_quiescent(machine):
+    """A publisher cannot read half-installed code or race a source release."""
+    shared = machine.root.parent / 'shared-inputs'
+    if shared.is_symlink(): raise RuntimeError('Unsafe shared-input directory')
+    if not shared.exists():
+        yield
+        return
+    unit = 'gambit-input-preparer.service'
+    original = machine.status(unit)
+    if original not in {'active', 'inactive', 'failed'}:
+        raise RuntimeError('Shared-input publisher is transitioning')
+    try:
+        if original == 'active': machine.stop(unit)
+        if machine.status(unit) not in {'inactive', 'failed'}:
+            raise RuntimeError('Shared-input publisher did not drain')
+        publication = shared / 'state' / 'publisher.lock'
+        if not publication.is_file() or publication.is_symlink():
+            raise RuntimeError('Shared-input publisher lock is missing or unsafe')
+        with ExitStack() as locks:
+            guard(locks, publication)
+            yield
+    finally:
+        if original == 'active': machine.start(unit)
+
+
+@contextmanager
+def release_quiescent(machine):
+    """Claim maintenance ownership before changing any service's state."""
     machine.state.mkdir(parents=True, exist_ok=True)
-    with ExitStack() as outer:
-        guard(outer, machine.state/'control.lock'); guard(outer, machine.backup/'backup.lock')
+    with ExitStack() as locks:
+        guard(locks, machine.state/'control.lock')
+        guard(locks, machine.backup/'backup.lock')
+        with preparation_quiescent(machine):
+            yield
+
+
+def apply(machine, manifest, files, expected_plan):
+    return _apply(machine, manifest, files, expected_plan)
+
+
+def _apply(machine, manifest, files, expected_plan):
+    machine.state.mkdir(parents=True, exist_ok=True)
+    with release_quiescent(machine):
         unfinished = [p for p in machine.state.glob('*/receipt.json')
                       if json.loads(p.read_text()).get('status') in {'installing', 'rollback_required'}]
         if unfinished: raise RuntimeError('Recover the unfinished release before another deployment')
@@ -308,10 +349,13 @@ def apply(machine, manifest, files, expected_plan):
 
 
 def rollback(machine, release_id):
+    return _rollback(machine, release_id)
+
+
+def _rollback(machine, release_id):
     if '/' in release_id or '..' in release_id: raise ValueError('Invalid release ID')
     folder = machine.state/release_id
-    with ExitStack() as outer:
-        guard(outer, machine.state/'control.lock'); guard(outer, machine.backup/'backup.lock')
+    with release_quiescent(machine):
         record = json.loads((folder/'receipt.json').read_text())
         require_packed_reader(machine.root, rollback_files(folder, record))
         machine.backup_ready(); machine.idle()

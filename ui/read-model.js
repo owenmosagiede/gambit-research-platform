@@ -48,7 +48,7 @@
   function references(parent, value) {
     const d=node("details",undefined,"definition-panel"); d.append(node("summary","Exact saved references"),node("pre",JSON.stringify(value,null,2))); parent.append(d);
   }
-  const words = value => ({succeeded:"Completed",p1:"P1",p2:"P2",unresolved:"Inconclusive",UNRESOLVED:"Inconclusive"})[value] || String(value || "Not recorded").replaceAll("_"," ").toLowerCase().replace(/^./,c=>c.toUpperCase());
+  const words = value => ({succeeded:"Completed",p1:"P1",p2:"P2",waiting_for_inputs:"Waiting for prepared inputs",unresolved:"Inconclusive",UNRESOLVED:"Inconclusive"})[value] || String(value || "Not recorded").replaceAll("_"," ").toLowerCase().replace(/^./,c=>c.toUpperCase());
   const badge = (value, scientific=false) => node("span",words(value),"research-badge " +
     (scientific && ["VALIDATED","admitted"].includes(value) ? "positive" : scientific && ["FAILED","rejected"].includes(value) ? "negative" : "neutral"));
   const stamp = value => value ? value.slice(0,19).replace("T"," ")+" UTC" : "not recorded";

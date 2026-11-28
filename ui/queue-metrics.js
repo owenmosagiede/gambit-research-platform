@@ -3,7 +3,7 @@
 (() => {
   const $ = id => document.getElementById(id), panel = $("queue-summary");
   if (!panel) return;
-  const waiting = $("queue-waiting-count"), completed = $("queue-completed-count"), status = $("queue-status");
+  const waiting = $("queue-waiting-count"), completed = $("queue-completed-count"), inputs = $("queue-inputs-count"), status = $("queue-status");
   let controller = null, timer = null, serial = 0, pageActive = true;
   const visible = () => pageActive && !document.hidden &&
     !["#ledger", "#ledger-page", "#signals", "#signal-page"].includes(window.location.hash);
@@ -24,13 +24,16 @@
       if (data.schema_version !== "research_metrics_v1" || data.counting_unit !== "canonical_research_jobs" ||
           !Number.isSafeInteger(data.queued) || data.queued < 0 ||
           !Number.isSafeInteger(data.completed_last_hour) || data.completed_last_hour < 0 ||
+          (data.waiting_for_inputs !== undefined && (!Number.isSafeInteger(data.waiting_for_inputs) || data.waiting_for_inputs < 0)) ||
           !Number.isFinite(stamp) || age < -5000 || age > 60000) throw new Error("Unverified counts");
       if (current !== serial || !visible()) return;
       waiting.textContent = String(data.queued); completed.textContent = String(data.completed_last_hour);
+      if (inputs) inputs.textContent = data.waiting_for_inputs === undefined ? "—" : String(data.waiting_for_inputs);
       status.textContent = `Checked ${new Date(stamp).toLocaleString()}. Refreshes every 30 seconds.`;
     } catch (_) {
       if (current !== serial || !visible()) return;
       waiting.textContent = "—"; completed.textContent = "—";
+      if (inputs) inputs.textContent = "—";
       status.textContent = "Research counts are unavailable. Refresh to retry; this does not stop research.";
     } finally {
       window.clearTimeout(timeout);

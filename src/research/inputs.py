@@ -619,6 +619,12 @@ def _phase_target_rows(store, manifest, period):
 
 
 def _load_target(root, member, plan, period, horizon):
+    from data.shared_inputs import current
+    shared = current(root)
+    if shared is not None and shared.role == 'consumer':
+        from data.shared_inputs.targets import read
+        with measure('shared_inputs.target_read'):
+            return read(root, member, plan, period, horizon)
     with measure('target.verify'):
         return _load_target_verified(root, member, plan, period, horizon)
 
@@ -630,6 +636,10 @@ def _target_prices(root, member, plan, period):
     read by construct_rows are projected, and only dates its phase-safe intervals
     can select. Each horizon still independently reconstructs every Target row.
     """
+    from data.shared_inputs import current
+    from data.shared_inputs.targets import building_prices, price_inputs
+    if current(root) is not None and not building_prices():
+        return price_inputs(root, member, plan, period)
     from data.verified_inputs import verified_prices, compact_memo
     def load():
         with measure('inputs.target_endpoints'):
@@ -662,10 +672,15 @@ def _load_target_verified(root, member, plan, period, horizon):
     endpoints = _target_prices(root, member, plan, period)
     snapshot, prices = strict_json(endpoints['snapshot']), endpoints['prices']
     schedule_payload = strict_json(store.payload(manifest['schedule']))
-    schedule, anchors, policy = memo(root, 'target_schedule',
-        {'batch': plan['batch_policy'], 'snapshot': member['price_snapshot']},
-        lambda: _schedule(store, plan['batch_policy'], snapshot['body']['coverage']['start'],
-                          snapshot['body']['coverage']['end'], install=False))
+    from data.shared_inputs import current
+    if current(root) is not None:
+        from data.shared_inputs.targets import schedule as shared_schedule
+        schedule, anchors, policy = shared_schedule(root, member, plan, period)
+    else:
+        schedule, anchors, policy = memo(root, 'target_schedule',
+            {'batch': plan['batch_policy'], 'snapshot': member['price_snapshot']},
+            lambda: _schedule(store, plan['batch_policy'], snapshot['body']['coverage']['start'],
+                              snapshot['body']['coverage']['end'], install=False))
     if (schedule_payload != {'schedule': schedule, 'anchors': anchors}
             or digest(schedule) != manifest['input_key']['schedule_sha256']
             or digest(anchors) != manifest['input_key']['anchors_sha256']

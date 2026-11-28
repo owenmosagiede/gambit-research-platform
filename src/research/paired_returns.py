@@ -100,14 +100,23 @@ def branch_data(root,plan,data,family,phase,horizon):
     bindings={m['instrument_id']:_targets(plan,m)[str(horizon)] for m in plan['members']}
     with phase_inputs(root,plan,phase,period=period):
         for member in plan['members']:
-            spot,_=_load_target(root,member,plan,period,horizon)
             binding=bindings[member['instrument_id']]
-            materialized=fx_total.read(root,binding['materialization']['id'],period=period,spot_rows=spot)
+            from data.shared_inputs import current
+            shared = current(root)
+            if shared is not None and shared.role == 'consumer':
+                from data.shared_inputs.targets import read_total
+                materialized = read_total(root, member, plan, period, horizon)
+                spot_ids = {row['lineage']['target_row_id'] for row in data['rows']
+                            if row['instrument'] == member['instrument_id']}
+            else:
+                spot,_=_load_target(root,member,plan,period,horizon)
+                spot_ids = {row['id'] for row in spot}
+                materialized=fx_total.read(root,binding['materialization']['id'],period=period,spot_rows=spot)
             if reference(materialized['manifest'])!=binding['materialization']:
                 raise ResearchError('Frozen financing Target changed')
             rows=materialized['observations']
             matched={r['spot_target_row_id']:r for r in rows}
-            if len(matched)!=len(rows) or set(matched)!={r['id'] for r in spot}:
+            if len(matched)!=len(rows) or set(matched)!=spot_ids:
                 raise ResearchError('Financing Target must preserve every exact paired spot operand once')
             lookup.update({(member['instrument_id'],identifier):row for identifier,row in matched.items()})
     for row in result['rows']:
@@ -132,6 +141,9 @@ def branch_data(root,plan,data,family,phase,horizon):
 
 def execute(jobs,rid,plan,adapter,prepare,profile,implementation):
     from research.direction import discovery_binding
+    from data.shared_inputs import current
+    context = current(jobs.root)
+    reuse_saved = context is not None and context.role == 'consumer'
     branches={f:branch_plan(plan,f) for f in FAMILIES};states={};links=[];pending=[]
     def update(h,f,**changes):
         states.setdefault(str(h),{family:{'p1_status':'pending','p2_status':'pending'} for family in FAMILIES})[f].update(changes)
@@ -146,11 +158,11 @@ def execute(jobs,rid,plan,adapter,prepare,profile,implementation):
         jobs._update(rid,horizons=horizons,progress={'total':len(horizons),'completed':sum(
             h['p1_status']=='complete' and h['p2_status']=='complete' for h in horizons)},results=links)
     for horizon in plan['horizons']:
-        jobs._check(rid);prepared=prepare('P1',horizon)
+        jobs._check(rid);prepared=None
         jobs._update(rid,status='p1',stage='P1',message=f'Paired spot and modelled total-return discovery: {horizon} weekdays.')
         common=None
         for family in FAMILIES:
-            branch=branches[family];update(horizon,family,p1_status='running')
+            branch=branches[family]
             relation={'recipe':branch['recipe'],'scope':branch['scope'],'mode':branch['mode'],
                 'target_family':family,'horizon':horizon,'horizon_unit':'scheduled_weekdays',
                 'members':[m['instrument_id'] for m in branch['members']],
@@ -158,15 +170,23 @@ def execute(jobs,rid,plan,adapter,prepare,profile,implementation):
                 'expected_direction':DISCOVERY_DIRECTION}
             if 'feature_application' in branch:relation['feature_application']=branch['feature_application']
             relationship=jobs.store.put('relationship',relation,relation)
-            jobs._record_access(rid,branch,'P1',horizon)
-            if common is None:common=adapter.load_phase(jobs.root,plan,prepared,'P1',horizon)
-            data=branch_data(jobs.root,plan,common,family,'P1',horizon)
-            jobs._check(rid)
-            trial=jobs._trial(branch,prepared,'P1',horizon,relationship,data,profile,implementation)
+            saved = jobs._saved_phase_result(rid, relationship, 'P1') if reuse_saved else None
+            if saved is not None:
+                trial, admission = saved['trial'], saved['admission']
+                links.append(ref(saved['link']))
+            else:
+                if prepared is None:prepared=prepare('P1',horizon)
+                update(horizon,family,p1_status='running')
+                jobs._record_access(rid,branch,'P1',horizon)
+                if common is None:common=adapter.load_phase(jobs.root,plan,prepared,'P1',horizon)
+                data=branch_data(jobs.root,plan,common,family,'P1',horizon)
+                jobs._check(rid)
+                trial=jobs._trial(branch,prepared,'P1',horizon,relationship,data,profile,implementation)
+                decision=trial['body']['admission']
+                admission=jobs.store.put('admission',{'trial':ref(trial)}, {'trial':ref(trial),'relationship':ref(relationship),
+                    'decision':decision,'evidence':trial['body'].get('evidence',{}),'reason_codes':trial['body'].get('reason_codes',[])})
+                links.append(ref(jobs._link(relationship,trial,admission)))
             decision=trial['body']['admission']
-            admission=jobs.store.put('admission',{'trial':ref(trial)}, {'trial':ref(trial),'relationship':ref(relationship),
-                'decision':decision,'evidence':trial['body'].get('evidence',{}),'reason_codes':trial['body'].get('reason_codes',[])})
-            links.append(ref(jobs._link(relationship,trial,admission)))
             update(horizon,family,p1_status=decision,p2_status='pending' if decision=='admitted' else 'not_admitted')
             if decision=='admitted':
                 binding=discovery_binding(trial,admission)
@@ -183,7 +203,14 @@ def execute(jobs,rid,plan,adapter,prepare,profile,implementation):
     common_cache={}
     for horizon,family,relationship,p1,admission,direction in pending:
         jobs._check(rid);branch=branches[family]
+        saved = jobs._saved_phase_result(rid, relationship, 'P2') if reuse_saved else None
+        if saved is not None:
+            links[:] = [r for r in links if jobs.store.resolve('link',r)['body']['relationship']!=ref(relationship)]
+            links.append(ref(saved['link']))
+            update(horizon,family,p2_status=saved['validation']['body']['decision'])
+            continue
         token={'plan_id':plan['plan_id'],'admitted_horizons':[horizon],
+               'target_family':family,
                'directions_by_horizon':{str(horizon):direction['direction']}}
         prepared=prepare('P2',horizon,token)
         jobs._update(rid,status='p2',stage='P2',message=f'{family}: validating its own P1 direction at {horizon} weekdays.')

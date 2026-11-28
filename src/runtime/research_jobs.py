@@ -6,7 +6,7 @@ are replaceable projections; OS locks prevent competing local writers/workers.
 from pathlib import Path
 from copy import deepcopy
 from datetime import datetime,timezone
-import hashlib, json, threading, uuid, logging
+import hashlib, json, threading, uuid, logging, time
 from research.contracts import (normalize_submission,request_id,canonical,digest,ref,
     profile_blockers,load_profile,ResearchError,ResearchConflict,ResearchBlocked,HORIZONS,DISCOVERY_DIRECTION)
 from research.schedule import period_for
@@ -14,9 +14,16 @@ from research.store import ResearchStore,inside,install_bytes,read_json,lock
 from research.performance import measure, counter, profiling
 from runtime.event_history import EventHistory
 
-ACTIVE={'queued','resolving','preparing','p1','p2'}
+ACTIVE={'queued','resolving','preparing','p1','p2','waiting_for_inputs'}
+RUNNABLE=ACTIVE-{'waiting_for_inputs'}
 TERMINAL={'blocked','failed','cancelled','succeeded'}
+SHARED_IDLE_RECHECK_SECONDS=30
 class Cancelled(Exception):pass
+class WaitingForInputs(Exception):
+    """A durable external preparation request, never a scientific outcome."""
+    def __init__(self, receipt):
+        self.receipt=receipt
+        super().__init__('Required shared inputs are being prepared outside the research worker')
 
 def now():return datetime.now(timezone.utc).isoformat(timespec='microseconds')
 
@@ -38,6 +45,9 @@ class ResearchJobs:
         self.supervisor=None;self.health_lock=threading.RLock()
         self.worker_state='stopped';self.worker_error=None;self.restarts=0
         self.session_id=str(uuid.uuid4());self.diagnostic_sequence=0;self.last_diagnostic=None
+        self._shared_waiting_initialized=False
+        self._shared_idle_snapshot=None;self._shared_idle_checked=0
+        self._execution_snapshot=threading.local()
         if start_worker:self.start()
     RESTART_DELAYS=(1,2,4)
 
@@ -342,7 +352,18 @@ class ResearchJobs:
             'horizons':[{'horizon':h,'p1_status':'pending','p2_status':'pending'} for h in horizons],
             'results':[],'mode':None,'created_at':original['created_at'],
             'queued_at':original['created_at'],'cancel_requested':False}
-        return self._save(job, verified_tail=(-1, None))
+        from data.shared_inputs import configured
+        if configured(self.root):
+            # Publish the nonrunnable state before _received can wake the
+            # executor. The coordinator makes the preparation request outside
+            # research-writer; acceptance never runs a builder or reads labels.
+            job.update(status='waiting_for_inputs',stage='checking_input_readiness',
+                message='Accepted. Checking whether shared research inputs are ready.',
+                shared_inputs_wait={'phase':'P2' if original.get('p2_followup') else 'P1',
+                    'horizons':list(horizons),'receipt':None})
+        job=self._save(job, verified_tail=(-1, None))
+        if job['status']=='waiting_for_inputs':self._remember_input_wait(job)
+        return job
 
     def _received(self, journal, index):
         rid=journal['canonical_request_id']
@@ -472,7 +493,7 @@ class ResearchJobs:
             job=self._read_job(rid)
             if job['status'] in ACTIVE:
                 job['cancel_requested']=True;job['message']='Cancellation requested; committed scientific evidence will be retained.'
-                if job['status']=='queued':job.update(status='cancelled',stage='cancelled')
+                if job['status'] in ('queued','waiting_for_inputs'):job.update(status='cancelled',stage='cancelled')
                 job=self._append(job)
         return self.public(job)
     def resume(self,rid):
@@ -497,6 +518,13 @@ class ResearchJobs:
     def _check(self,rid):
         if self._cancelled(rid):raise Cancelled()
     def _pending(self):
+        self._poll_shared_inputs()
+        from data.shared_inputs import configured
+        shared=configured(self.root)
+        census=self._idle_input_inventory() if shared else None
+        if (shared and census==self._shared_idle_snapshot
+                and time.monotonic()-self._shared_idle_checked<SHARED_IDLE_RECHECK_SECONDS):
+            return []
         from runtime.experiment_identity import IdentityIndex
         from data.fx_currency_migration import MARKER
         with lock(self.root,'research-writer'):
@@ -529,12 +557,211 @@ class ResearchJobs:
                 if job is None:
                     # Recover after releasing the writer lock, through normal Submit.
                     found.append({'request_id':p.stem,'original':original})
-                elif job['status'] in ACTIVE:found.append(job)
+                elif job['status'] in RUNNABLE:found.append(job)
         for i,job in enumerate(found):
             if 'original' in job:
                 self.submit(dict(job['original']['intent'],request_id=job['request_id']))
                 found[i]=self._read_job(job['request_id'])
-        return [job['request_id'] for job in sorted(found,key=self.queue_key)]
+        result=[job['request_id'] for job in sorted(found,key=self.queue_key)]
+        if shared and not result and census==self._idle_input_inventory():
+            # Cache only an empty runnable set, never a pending job or scientific
+            # outcome. Atomic intake/state publication changes a directory
+            # generation and forces the full reader before execution. An idle
+            # full pass repeats within 30 seconds even without such a change.
+            self._shared_idle_snapshot=census;self._shared_idle_checked=time.monotonic()
+        else:self._shared_idle_snapshot=None
+        return result
+
+    def _idle_input_inventory(self):
+        values=[]
+        for relative in ('storage/catalog/submissions','storage/catalog/operations/jobs',
+                         'storage/catalog/operations/experiment_intake/requests'):
+            path=inside(self.root,relative)
+            try:
+                value=path.stat()
+                values.append((value.st_dev,value.st_ino,value.st_mtime_ns,value.st_ctime_ns))
+            except FileNotFoundError:values.append(None)
+        return tuple(values)
+
+    def _input_wait_path(self,rid):
+        return inside(self.root,'storage/catalog/operations/shared_input_waits/'+request_id(rid)+'.json')
+
+    def _remember_input_wait(self,job):
+        marker={'request_id':job['request_id'],'attempt_id':job['attempt_id']}
+        install_bytes(self._input_wait_path(job['request_id']),canonical(marker)+b'\n',mutable=True)
+
+    def _wait_for_inputs(self,rid,receipt):
+        # The scientific records and the frozen submission remain untouched.
+        job=self._update(rid,status='waiting_for_inputs',stage='waiting_for_inputs',
+            message='Waiting for shared inputs to be prepared. The research worker is available for other jobs.',
+            blockers=[],shared_inputs_wait={'receipt':deepcopy(receipt)})
+        self._remember_input_wait(job)
+
+    def _require_shared_inputs(self,rid,plan,phase,horizons,admission=None):
+        from data.shared_inputs import configured
+        if not configured(self.root):return
+        from runtime import input_preparation
+        receipt=input_preparation.request(self.root,plan,implementation(),phase=phase,
+            horizons=list(horizons),admission=admission,request_id=rid)
+        state=input_preparation.status(self.root,receipt)
+        if state['state']=='ready':
+            with lock(self.root,'research-writer'):
+                job=self._read_job(rid)
+                if self._bind_input_receipt(job,receipt,state):self._append(job)
+            return
+        if state['state']=='pending':raise WaitingForInputs(receipt)
+        raise ResearchBlocked(state.get('blockers') or [{'code':'SHARED_INPUT_PREPARATION_FAILED',
+            'message':'Shared input preparation needs inspection; research has not used the unavailable inputs.'}])
+
+    @staticmethod
+    def _bind_input_receipt(job,receipt,state):
+        """Operational provenance only; never changes a sample or Target ID."""
+        summary={'id':receipt['id'],'phase':receipt['phase'],
+            'task_keys':[task['id'] for task in receipt.get('tasks',[])]}
+        if state.get('artifacts') is not None:summary['artifacts']=deepcopy(state['artifacts'])
+        key=receipt['id']+':'+receipt['phase']
+        previous=job.get('shared_input_receipts',{}).get(key)
+        if previous is not None:
+            if previous!=summary:raise ResearchConflict('Ready shared-input receipt changed')
+            return False
+        job.setdefault('shared_input_receipts',{})[key]=summary
+        return True
+
+    def _poll_shared_inputs(self):
+        """Only the coordinator requeues the same request after external READY.
+
+        The locator files are disposable. A restart discovers them once from job
+        projections, then every state change is checked against the authoritative
+        event chain before publication. Preparation never writes research jobs.
+        """
+        from data.shared_inputs import configured
+        if not configured(self.root):return
+        from runtime import input_preparation
+        if not self._shared_waiting_initialized:
+            for path in inside(self.root,'storage/catalog/operations/jobs').glob('*.json'):
+                try:
+                    job=read_json(path)
+                    if job.get('status')=='waiting_for_inputs':self._remember_input_wait(job)
+                except (OSError,ValueError,KeyError,TypeError):continue
+            self._shared_waiting_initialized=True
+        changes=[]
+        for path in inside(self.root,'storage/catalog/operations/shared_input_waits').glob('*.json'):
+            try:
+                rid=request_id(path.stem)
+                # Pending inspection verifies only this job's committed head.
+                # It cannot execute or publish research. A fresh full event
+                # snapshot below authorizes all actual state publications.
+                original,job=input_preparation._job_evidence(self.root,rid)
+                if job['status']!='waiting_for_inputs':
+                    path.unlink(missing_ok=True);continue
+                waiting=deepcopy(job['shared_inputs_wait'])
+                attempt=job['attempt_id']
+                # Dependency checks and the preparer's status read do not hold
+                # the shared research publication lock.
+                receipt=waiting.get('receipt')
+                if receipt is None:
+                    reason=self._resume_blocker(rid)
+                    if reason:
+                        state={'state':'invalid','blockers':[reason]}
+                    else:
+                        try:
+                            receipt=input_preparation.request(self.root,original['frozen_plan'],
+                                implementation(),phase=waiting['phase'],
+                                horizons=waiting['horizons'],request_id=rid)
+                            state=input_preparation.status(self.root,receipt)
+                        except (ResearchError,OSError,KeyError,TypeError) as error:
+                            state={'state':'invalid','blockers':getattr(error,'blockers',None) or [
+                                {'code':'SHARED_INPUT_REQUEST_FAILED','message':str(error)[:600]}]}
+                else:state=input_preparation.status(self.root,receipt)
+                if state['state']=='pending':
+                    if waiting.get('receipt') is not None:continue
+                changes.append((path,rid,attempt,waiting,receipt,state,original['record_sha256']))
+            except (OSError,ValueError,KeyError,TypeError) as exc:
+                # The regular queue/history reader retains integrity reporting;
+                # an unreadable preparation receipt cannot become READY.
+                self._diagnostic('SHARED_INPUT_STATUS_UNAVAILABLE',request_id=path.stem,
+                    error_type=type(exc).__name__)
+        if not changes:return
+        with lock(self.root,'research-writer'):
+            snapshot=self._event_snapshot()
+            for path,rid,attempt,waiting,receipt,state,source_sha in changes:
+                try:
+                    job=self._read_job(rid,snapshot)
+                    if (job['status']!='waiting_for_inputs' or job['attempt_id']!=attempt
+                            or job.get('shared_inputs_wait')!=waiting
+                            or self._submission(rid)['record_sha256']!=source_sha):continue
+                    if job['cancel_requested']:
+                        job.update(status='cancelled',stage='cancelled')
+                    elif state['state']=='pending':
+                        job['shared_inputs_wait']=dict(waiting,receipt=receipt)
+                    elif state['state']=='ready':
+                        job.update(status='queued',stage='inputs_ready',queued_at=now(),blockers=[],
+                            message='Shared inputs are ready. Continuing the same frozen research job.')
+                        job['shared_inputs_ready']=receipt
+                        self._bind_input_receipt(job,receipt,state)
+                        job.pop('shared_inputs_wait',None)
+                    else:
+                        job.update(status='blocked',stage='blocked',
+                            message='Shared input preparation needs inspection. Committed research is preserved.',
+                            blockers=state.get('blockers') or [{'code':'SHARED_INPUT_PREPARATION_FAILED',
+                                'message':'Required shared inputs could not be prepared.'}])
+                    self._append(job)
+                    if state['state']!='pending' or job['status']!='waiting_for_inputs':path.unlink(missing_ok=True)
+                except (OSError,ValueError,KeyError,TypeError) as exc:
+                    self._diagnostic('SHARED_INPUT_STATUS_UNAVAILABLE',request_id=rid,
+                        error_type=type(exc).__name__)
+
+    def _saved_phase_result(self,rid,relationship,phase):
+        """Resolve this job's committed phase without loading the sample again."""
+        if phase not in ('P1','P2'):raise ResearchError('Unknown saved research phase')
+        snapshot=getattr(self._execution_snapshot,'value',None)
+        if snapshot and snapshot['request_id']==rid:
+            bindings=snapshot['results']
+        else:
+            bindings=self._read_job(rid).get('results',[])
+        submission=self._submission(rid);plan=submission['frozen_plan']
+        matches=[]
+        for binding in bindings:
+            link=self.store.resolve('link',binding)
+            body=link['body']
+            if body['relationship']!=ref(relationship):continue
+            trials=[self.store.resolve('trial',value) for value in body['trial_results']]
+            trial=next((t for t in trials if t['body']['stage']==phase),None)
+            if trial is None:continue
+            key=trial['scientific_key'];h=key['horizon']
+            profile=submission['research_spec']
+            expected_profile={'id':profile['id'],'version':profile['version'],'content_sha256':digest(profile)}
+            executor=self.store.resolve('implementation',key['implementation'])
+            if (key['relationship']!=ref(relationship) or key['stage']!=phase
+                    or key['period']!=period_for(plan,phase,h)
+                    or key['research_spec']!=expected_profile
+                    or executor['body']!=submission['implementation']):
+                raise ResearchConflict('Saved phase differs from this frozen request')
+            for item in trials:
+                for artifact in item['body']['artifact_manifests']:self.store.verify_artifact(artifact)
+            admissions=[self.store.resolve('admission',r) for r in body['admission_results']]
+            p1=next((t for t in trials if t['body']['stage']=='P1'),None)
+            if len(admissions)!=1 or p1 is None:
+                raise ResearchConflict('Saved phase lacks its exact P1 admission')
+            admission=admissions[0]
+            if (admission['scientific_key']!={'trial':ref(p1)} or admission['body']['trial']!=ref(p1)
+                    or admission['body']['relationship']!=ref(relationship)
+                    or admission['body']['decision']!=p1['body']['admission']):
+                raise ResearchConflict('Saved phase admission differs')
+            validations=[self.store.resolve('validation',r) for r in body.get('validation_results',[])]
+            validation=next((v for v in validations if v['body'].get('evaluation_trial')==ref(trial)),None) if phase=='P2' else None
+            if phase=='P2' and (validation is None or admission['body']['decision']!='admitted'
+                    or validation['body']['discovery_trial']!=ref(p1)
+                    or validation['body']['relationship']!=ref(relationship)
+                    or validation['scientific_key']!={'discovery':ref(p1),'evaluation':ref(trial)}
+                    or key['discovery_trial']!=ref(p1)
+                    or key['discovery_effect']!=p1['body']['metrics']['primary_effect']):
+                raise ResearchConflict('Saved P2 lacks its exact admitted discovery')
+            matches.append({'trial':trial,'admission':admission,'validation':validation,'link':link})
+        if len(matches)>1:
+            unique={digest(m['trial']) for m in matches}
+            if len(unique)!=1:raise ResearchConflict('Multiple saved phase trials disagree')
+        return matches[-1] if matches else None
 
     def _worker_ready(self,state):
         with self.health_lock:
@@ -644,17 +871,26 @@ class ResearchJobs:
         self.store.put('exposure',key,body)
     def _run(self,rid):
         from data.verified_inputs import execution_inputs
+        from data.shared_inputs import configured,consumer
         # Lifetime is one frozen submission attempt, never the web session.
         with profiling(join_existing=True) as performance:
             try:
-                with execution_inputs(self.root, implementation()):
-                    return self._execute(rid)
+                actual=implementation()
+                with execution_inputs(self.root,actual):
+                    if not configured(self.root):return self._execute(rid)
+                    submission=self._submission(rid);job=self._read_job(rid)
+                    self._execution_snapshot.value={'request_id':rid,'results':deepcopy(job.get('results',[]))}
+                    with consumer(self.root,actual,submission.get('frozen_plan'),request_id=rid):
+                        return self._execute(rid)
             finally:
+                self._execution_snapshot.__dict__.pop('value',None)
                 # Logging must not change a scientific outcome or recovery path.
                 try:self._diagnostic('RESEARCH_ATTEMPT_PERFORMANCE',request_id=rid,performance=performance.report())
                 except Exception:logging.getLogger(__name__).exception('Could not record attempt performance')
 
     def _execute(self,rid):
+        from data.shared_inputs import configured
+        plan=None;input_phase='P1';input_admission=None;followup_read=None
         try:
             # Internal/direct invocation must also preserve terminal requests.
             with lock(self.root,'research-writer'):
@@ -686,13 +922,23 @@ class ResearchJobs:
             if execution_approval:
                 verify_committed_closure(self.store,execution_approval,submission,plan)
                 record_execution(self.root,execution_approval,submission,actual,previous['attempt_id'])
-            self._update(rid,mode=plan['mode'],plan=ref(planrecord),status='preparing',stage='P1 preparation',message='Preparing only required discovery Feature coverage.')
+            followup=submission.get('p2_followup')
+            self._update(rid,mode=plan['mode'],plan=ref(planrecord),status='preparing',
+                stage='P2 preflight' if followup else 'P1 preparation',
+                message=('Verifying original discovery evidence for validation-only continuation.'
+                    if followup else 'Preparing only required discovery Feature coverage.'))
             def progress(*args,**kwargs):self._check(rid)
             horizons=plan.get('horizons',HORIZONS)
+            if not followup:self._require_shared_inputs(rid,plan,'P1',horizons)
             prepared_periods={}
             def prepare(phase,horizon,admission=None):
+                nonlocal input_phase,input_admission
+                input_phase,input_admission=phase,admission
                 period=period_for(plan,phase,horizon)
                 key=(phase,period['start_inclusive'],period['end_exclusive'])
+                # Feature preparation may share a period across horizons, but
+                # every Target horizon/family has its own readiness contract.
+                self._require_shared_inputs(rid,plan,phase,[horizon],admission)
                 if key not in prepared_periods:
                     options={'progress':progress,'cancelled':lambda:self._cancelled(rid)}
                     if admission is not None:options['admission']=admission
@@ -707,7 +953,6 @@ class ResearchJobs:
                 return
             from research.direction import discovery_binding, verify_followup, verify_no_prior_p2
             direction_policy = plan['intent']['expected_direction']
-            followup = submission.get('p2_followup')
             if followup:
                 if direction_policy != DISCOVERY_DIRECTION:
                     raise ResearchError('P2 follow-up requires its pinned discovery-selected implementation')
@@ -717,6 +962,11 @@ class ResearchJobs:
                 saved = verify_followup(self, submission, plan, verify_artifacts=True)
                 committed_followups = verify_no_prior_p2(self, submission, plan, saved)
                 horizons = tuple(saved)
+                if configured(self.root):
+                    from runtime.input_preparation import followup_authorization,_begin_followup_read
+                    authorization=followup_authorization(submission,previous,plan,actual,saved)
+                    self._update(rid,shared_followup_authorization=authorization)
+                    followup_read=_begin_followup_read(self.root,rid,authorization)
             else:
                 saved = {}
                 committed_followups = {}
@@ -741,7 +991,10 @@ class ResearchJobs:
                 if 'feature_application' in plan:
                     relation['feature_application']=plan['feature_application']
                 relationship=self.store.put('relationship',relation,relation)
-                p1=committed_trial(self.store,execution_approval,submission,plan,'P1',horizon,relationship)
+                saved_result=(self._saved_phase_result(rid,relationship,'P1')
+                    if configured(self.root) and execution_approval is None else None)
+                p1=(saved_result['trial'] if saved_result else
+                    committed_trial(self.store,execution_approval,submission,plan,'P1',horizon,relationship))
                 if p1 is None:
                     prepared=prepare('P1',horizon)
                     self._record_access(rid,plan,'P1',horizon)
@@ -790,7 +1043,9 @@ class ResearchJobs:
                 for horizon,relationship,p1,admission,effect,direction_binding in pending:
                     self._check(rid);self._update(rid,status='p2',stage='P2',message=f'P2 {plan["mode"]}: {horizon} scheduled weekdays.')
                     self._horizon(rid,horizon,p2_status='running')
-                    p2 = committed_followups.get(horizon)
+                    saved_result=(self._saved_phase_result(rid,relationship,'P2')
+                        if configured(self.root) and execution_approval is None else None)
+                    p2 = saved_result['trial'] if saved_result else committed_followups.get(horizon)
                     if p2 is None:
                         p2=committed_trial(self.store,execution_approval,submission,plan,'P2',horizon,relationship,
                             discovery_effect=effect,discovery_trial=ref(p1))
@@ -815,12 +1070,34 @@ class ResearchJobs:
             self._check(rid);self._update(rid,status='succeeded',stage='complete',message='Research execution completed. Each horizon retains its own scientific outcome.',results=links)
         except Cancelled:
             self._update(rid,status='cancelled',stage='cancelled',message='Execution stopped at a safe checkpoint. Committed results are retained.')
+        except WaitingForInputs as exc:
+            self._wait_for_inputs(rid,exc.receipt)
         except Exception as exc:
+            from data.shared_inputs import MissingInput,InvalidInput
             if getattr(exc,'cancelled',False) or type(exc).__name__=='InputsCancelled':
                 self._update(rid,status='cancelled',stage='cancelled',message='Execution stopped at a safe checkpoint. Committed results are retained.')
+            elif isinstance(exc,MissingInput) and plan is not None:
+                from runtime import input_preparation
+                try:
+                    receipt=input_preparation.request_requirement(self.root,exc.requirement,implementation(),plan,
+                        phase=exc.phase or input_phase,admission=getattr(exc,'admission',None) or input_admission,
+                        request_id=rid)
+                except (OSError,ValueError,KeyError,TypeError) as error:
+                    self._update(rid,status='blocked',stage='blocked',
+                        blockers=[{'code':'SHARED_INPUT_REQUEST_FAILED','message':str(error)[:600]}],
+                        message='Shared input preparation could not be requested. Existing research is preserved.')
+                else:self._wait_for_inputs(rid,receipt)
+            elif isinstance(exc,InvalidInput):
+                self._update(rid,status='blocked',stage='blocked',
+                    blockers=[{'code':'SHARED_INPUT_INVALID','message':str(exc)[:600]}],
+                    message='A shared input failed verification. Research requires inspection before continuing.')
             elif isinstance(exc,ResearchBlocked) or hasattr(exc,'blockers'):
                 blockers=exc.blockers
                 self._update(rid,status='blocked',stage='blocked',blockers=blockers,message='Execution is blocked by the listed requirements. No policy is guessed.')
             else:
                 self._update(rid,status='failed',stage='failed',message='Execution failed; committed evidence is retained and can be reconciled on resume.',
                     blockers=[{'code':'EXECUTION_ERROR','message':str(exc)[:600]}])
+        finally:
+            if followup_read is not None:
+                from runtime.input_preparation import _end_followup_read
+                _end_followup_read(followup_read)

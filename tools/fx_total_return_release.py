@@ -21,7 +21,7 @@ from research.store import read_json,lock,install_bytes
 from research.contracts import canonical,digest
 from research.schedule import load_schedule
 
-ACTIVE={'queued','resolving','preparing','p1','p2'}
+ACTIVE={'queued','resolving','preparing','p1','p2','waiting_for_inputs'}
 
 def idle(root):
     """Require each current projection to match its immutable committed event."""

@@ -10,6 +10,7 @@ from copy import deepcopy
 from research.contracts import HORIZONS, canonical, digest, ref
 
 SCHEMA = 'research_benchmark_saved_closure_v1'
+SCHEMA_V2 = 'research_benchmark_saved_closure_v2'
 PREFIX = {'relationship':'RELATIONSHIP','trial':'TRIAL','implementation':'RESEARCHIMPLEMENTATION',
           'exposure':'EXPOSURE','admission':'ADMISSION','validation':'VALIDATION','link':'RESEARCHLINK'}
 
@@ -50,14 +51,14 @@ def artifact_projection(value, binding, key, normalized_key):
     return result
 
 
-def scientific_projection(provenance, expected_implementation):
+def scientific_projection(provenance, expected_implementation, *, expected_horizons=HORIZONS):
     """Re-derive the comparison from saved records, without trusting report hashes."""
     require(set(provenance) == {'job','horizons'}, 'unexpected provenance fields')
     job = provenance['job']
     require(set(job) == {'status','mode','horizons'} and job['status'] == 'succeeded', 'job not complete')
-    require([r['horizon'] for r in job['horizons']] == list(HORIZONS), 'job horizon population differs')
+    require([r['horizon'] for r in job['horizons']] == list(expected_horizons), 'job horizon population differs')
     rows = provenance['horizons']
-    require([r['horizon'] for r in rows] == list(HORIZONS), 'saved horizon population differs')
+    require([r['horizon'] for r in rows] == list(expected_horizons), 'saved horizon population differs')
     result = []
     for row in rows:
         require(set(row) == {'horizon','relationship','trials','admissions','validations','link'},
@@ -92,6 +93,13 @@ def scientific_projection(provenance, expected_implementation):
                 normal['scientific_key']['discovery_trial'] = edge(key['discovery_trial'],p1,'trial:P1:' + str(h))
                 require(key['discovery_effect'] == p1['body']['metrics']['primary_effect'] and
                         p1['body']['admission'] == 'admitted', 'P2 admission/discovery effect differs')
+                if 'direction_binding' in key:
+                    from research.direction import discovery_binding
+                    require(key['direction_binding'] == discovery_binding(p1, row['admissions'][0]),
+                            'P2 selected direction evidence differs')
+                    normal['scientific_key']['direction_binding'] = dict(
+                        key['direction_binding'], discovery_trial=marker('trial:P1:' + str(h)),
+                        admission=marker('admission:' + str(h)))
             exposure = item['exposure']; normal_exposure = checked('exposure',exposure)
             require(exposure['scientific_key'] == {'trial_key':digest(key)}, 'exposure trial-key derivation differs')
             require(exposure['body']['relationship'] == ref(relationship) and
@@ -126,6 +134,12 @@ def scientific_projection(provenance, expected_implementation):
                 normal['scientific_key']['evaluation'] = edge(validation['scientific_key']['evaluation'],p2,'trial:P2:' + str(h))
                 normal['body']['evaluation_trial'] = edge(validation['body']['evaluation_trial'],p2,'trial:P2:' + str(h))
                 require(validation['body']['decision'] == p2['body']['decision'], 'saved validation decision differs')
+                if 'direction_binding' in p2['scientific_key']:
+                    require(validation['body'].get('direction_binding') == p2['scientific_key']['direction_binding'],
+                            'saved validation selected direction differs')
+                    normal['body']['direction_binding'] = dict(
+                        validation['body']['direction_binding'], discovery_trial=marker('trial:P1:' + str(h)),
+                        admission=marker('admission:' + str(h)))
             else:
                 require(validation['body']['evaluation_trial'] is None and 'evaluation' not in validation['scientific_key'],
                         'precheck validation refers to unexpected P2')
@@ -142,6 +156,9 @@ def scientific_projection(provenance, expected_implementation):
 
 def capture_closure(store, job, *, expected_implementation):
     """Read and verify authoritative saved results; call outside timed intervals."""
+    if ([row['horizon'] for row in job['horizons']] != list(HORIZONS)
+            or any('paired_targets' in row for row in job['horizons'])):
+        return _capture_v2(store, job, expected_implementation)
     rows = {}
     for binding in job['results']:
         link = store.resolve('link',binding)
@@ -166,12 +183,72 @@ def capture_closure(store, job, *, expected_implementation):
 
 
 def validate_capture(value):
+    if value.get('schema') == SCHEMA_V2:
+        require(set(value) == {'schema','expected_implementation','provenance','scientific','scientific_sha256'},
+                'capture schema differs')
+        scientific = _projection_v2(value['provenance'], value['expected_implementation'])
+        require(value['scientific'] == scientific and value['scientific_sha256'] == digest(scientific),
+                'capture projection/checksum differs from its saved records')
+        return scientific
     require(set(value) == {'schema','expected_implementation','provenance','scientific','scientific_sha256'} and
             value['schema'] == SCHEMA, 'capture schema differs')
     scientific = scientific_projection(value['provenance'],value['expected_implementation'])
     require(value['scientific'] == scientific and value['scientific_sha256'] == digest(scientific),
             'capture projection/checksum differs from its saved records')
     return scientific
+
+
+def _projection_v2(provenance, implementation):
+    require(set(provenance) == {'job', 'branches'}, 'unexpected paired provenance fields')
+    job = provenance['job']
+    require(set(job) == {'status', 'mode', 'horizons'} and job['status'] == 'succeeded', 'job not complete')
+    horizons = [row['horizon'] for row in job['horizons']]
+    require(bool(horizons) and horizons == sorted(set(horizons))
+            and all(h in HORIZONS for h in horizons), 'active horizon population differs')
+    paired = any('paired_targets' in row for row in job['horizons'])
+    families = ['price_return', 'total_return'] if paired else ['price_return']
+    require(set(provenance['branches']) == set(families), 'paired Target population differs')
+    branches = {}
+    for family in families:
+        statuses = []
+        for row in job['horizons']:
+            if paired:
+                require(set(row.get('paired_targets', {})) == set(families), 'paired job status population differs')
+                statuses.append(dict(deepcopy(row['paired_targets'][family]), horizon=row['horizon']))
+            else:
+                statuses.append(deepcopy(row))
+        rows = provenance['branches'][family]
+        require(all(row['relationship']['body'].get('target_family', 'price_return') == family for row in rows),
+                'relationship Target family differs')
+        branches[family] = scientific_projection(
+            {'job': {'status': job['status'], 'mode': job['mode'], 'horizons': statuses}, 'horizons': rows},
+            implementation, expected_horizons=horizons)
+    return {'job': deepcopy(job), 'branches': branches}
+
+
+def _capture_v2(store, job, implementation):
+    branches = {}
+    for binding in job['results']:
+        link = store.resolve('link', binding); body = link['body']
+        relationship = store.resolve('relationship', body['relationship'])
+        h = relationship['body']['horizon']; family = relationship['body'].get('target_family', 'price_return')
+        rows = branches.setdefault(family, {})
+        require(h not in rows, 'multiple result links for one family/horizon')
+        trials = []
+        for trial_ref in body['trial_results']:
+            trial = store.resolve('trial', trial_ref)
+            trials.append({'record': trial,
+                           'implementation': store.resolve('implementation', trial['scientific_key']['implementation']),
+                           'exposure': store.resolve('exposure', trial['body']['exposure']),
+                           'artifacts': [store.verify_artifact(a) for a in trial['body']['artifact_manifests']]})
+        rows[h] = {'horizon': h, 'relationship': relationship, 'trials': trials,
+                   'admissions': [store.resolve('admission', a) for a in body['admission_results']],
+                   'validations': [store.resolve('validation', v) for v in body['validation_results']], 'link': link}
+    provenance = {'job': {k: deepcopy(job[k]) for k in ('status', 'mode', 'horizons')},
+                  'branches': {family: [rows[h] for h in sorted(rows)] for family, rows in branches.items()}}
+    scientific = _projection_v2(provenance, implementation)
+    return {'schema': SCHEMA_V2, 'expected_implementation': deepcopy(implementation), 'provenance': provenance,
+            'scientific': scientific, 'scientific_sha256': digest(scientific)}
 
 
 def compare_closures(old, new):

@@ -145,6 +145,18 @@ class ReleaseTests(unittest.TestCase):
             server.guard(stack,self.m.backup/'backup.lock')
             with self.assertRaisesRegex(RuntimeError,'owns'):self.apply()
         self.assertFalse(self.m.events)
+    def test_fresh_last_good_capture_does_not_bypass_active_backup_lock(self):
+        failed={'status':'failed','finished_at':datetime.now(timezone.utc).isoformat(),
+                'error_type':'TimeoutError','phase':'quiescent_reconciliation'}
+        path=self.m.backup/'status.json';path.write_text(json.dumps(failed));before=path.read_bytes()
+        (self.m.backup/'last-successful.json').write_text(json.dumps({'status':'succeeded',
+            'snapshot_id':'a'*64,'captured_at':datetime.now(timezone.utc).isoformat()}))
+        self.m.backup_ready()
+        with ExitStack() as stack:
+            server.guard(stack,self.m.backup/'backup.lock')
+            with self.assertRaisesRegex(RuntimeError,'backup.lock'):self.apply()
+        self.assertFalse(self.m.events)
+        self.assertEqual(path.read_bytes(),before)
     def test_failed_install_restores_code_and_services(self):
         self.m.fail_write=True
         with self.assertRaisesRegex(RuntimeError,'write failure'):self.apply()

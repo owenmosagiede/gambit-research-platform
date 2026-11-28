@@ -8,12 +8,12 @@
   const board = $("queue-board"), status = $("queue-status"), refresh = $("queue-refresh");
   if (!board || !status || !refresh) return;
   const groups = [
-    ["waiting", "In Queue", ["queued", "submitting"]],
+    ["waiting", "In Queue / Waiting for inputs", ["queued", "submitting", "waiting_for_inputs"]],
     ["running", "Preparing / In P1 / In P2", ["resolving", "preparing", "p1", "p2"]],
     ["attention", "Needs attention", ["blocked", "failed", "unconfirmed", "rejected"]]
   ];
   const labels = {rejected:"Submission rejected", submitting:"Saving submission", unconfirmed:"Receipt unconfirmed", queued: "Queued", resolving: "Checking inputs", preparing: "Preparing observations",
-    p1: "In P1", p2: "In P2", blocked: "Blocked", failed: "Execution failed", succeeded: "Completed", cancelled: "Cancelled"};
+    p1: "In P1", p2: "In P2", waiting_for_inputs: "Waiting for prepared inputs", blocked: "Blocked", failed: "Execution failed", succeeded: "Completed", cancelled: "Cancelled"};
   let timer = null, loading = false, active = true, last = null, stale = false, rendered = null, ledgerRendered = null;
   let initialReadSettled = false;
   let focusedRequest = null;

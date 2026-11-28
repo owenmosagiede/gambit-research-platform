@@ -391,7 +391,7 @@ main { width: min(100%, 1460px); margin-top: 48px; padding-inline: 40px; }
 .queue-card .text-button + .text-button, .ledger-card .text-button + .text-button { margin-left: 16px; }
 .queue-card .card-action-status { margin-top: 12px; color: var(--g-text); }
 
-.queue-metrics { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 24px; margin: 24px 0; }
+.queue-metrics { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 24px; margin: 24px 0; }
 .queue-metric { padding: 24px; border: 1px solid var(--g-border); border-radius: var(--g-radius); }
 .queue-metric h2 { margin: 0; font-size: 16px; font-weight: 500; }
 .queue-metric-value { margin: 20px 0; font-size: clamp(40px, 5vw, 64px); font-weight: 500; line-height: 1; font-variant-numeric: tabular-nums; }

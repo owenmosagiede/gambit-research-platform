@@ -111,7 +111,7 @@ def export(root,destination):
             if not stack.enter_context(lock(root,name,nonblocking=True)):
                 raise ValueError('Stop and drain services before export: '+name+' is owned')
         for p in (root/'storage/catalog/operations/jobs').glob('*.json'):
-            if json.loads(p.read_bytes()).get('status') in {'queued','resolving','preparing','p1','p2'}:
+            if json.loads(p.read_bytes()).get('status') in {'queued','resolving','preparing','p1','p2','waiting_for_inputs'}:
                 raise ValueError('Drain all accepted jobs before export')
         return inventory(root,destination)
 
