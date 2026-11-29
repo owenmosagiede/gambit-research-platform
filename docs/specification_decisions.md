@@ -1,5 +1,21 @@
 # Specification decisions and implementation gates
 
+> 28 November 2026 worker-pool design decision: the user requests an updated
+> specification for workers that select compatible Target bundles, prepare/reuse
+> inputs, execute member jobs concurrently and publish results safely. The user
+> explicitly defers implementation until the macro batches finish. The owning
+> contract is [Spec 10](../specs/10_runtime_recovery_storage.md#planned-target-bundle-worker-pool),
+> with [28](../specs/28_shared_input_preparation.md#planned-worker-pool-amendment)
+> and [23](../specs/23_p1_p2_submit_execution.md#planned-target-bundle-execution).
+> Atomic per-task claims, fencing, private staging, immutable publication, own-job
+> P2 admission and recovery without overwriting completed results are requirements.
+> Local SQLite claim authority, phase-safe series/views, brokered publication,
+> fairness/lease defaults and the staged capacity plan are engineering design
+> choices requiring implementation and qualification. Twenty workers and the
+> discussed 32-vCPU/64-GiB host are targets to benchmark, not proven capacity or an
+> approved purchase. No new research programme, executor, service or deployment
+> is started by this amendment; current macro work retains its frozen authority.
+
 > Subsequent 27 November 2026 incremental-value decision: the user requires P3
 > to measure each signal's incremental value to the model containing it, preserve
 > this as metadata, and support a Signal Library ranked greatest to least by

@@ -1,5 +1,12 @@
 # 23 — P1/P2 Submit execution
 
+> Planned concurrency amendment: [target-bundle execution](#planned-target-bundle-execution)
+> below describes the future worker pool, with ownership/recovery in
+> [10](10_runtime_recovery_storage.md#planned-target-bundle-worker-pool) and input
+> reuse in [28](28_shared_input_preparation.md#planned-worker-pool-amendment).
+> Existing execution remains authoritative until implementation and release.
+> No active macro request changes executor or policy through this specification.
+
 This is the current additive implementation contract for the four-input Experiment
 form, retained P1/P2 kernels, local worker and research records. It supersedes earlier
 statements that Submit is inert or that P1/P2 are placeholders. It does not change
@@ -263,3 +270,81 @@ non-FX research adapter limitation remains explicit. No new threshold, bulk
 migration, parameter search, P3/P4/P5, broker connection or order execution is included.
 A future submitted experiment must still satisfy per-member coverage and statistical
 criteria; enabling the approved process is not a successful research outcome.
+
+## Planned target-bundle execution
+
+Status: **design only; implementation waits for both macro programmes specified
+in [10](10_runtime_recovery_storage.md#scope-and-deferred-implementation-gate)**.
+This amendment applies to the versioned adapters explicitly qualified for the new
+pool, initially the existing individual FX TS Spot and paired modelled Total
+Return pathways. It does not implicitly enable a new CS, P3/P4 or P5 executor.
+The installed restricted two-worker mode is not authorisation to set its current
+worker-count option to twenty.
+
+### Programme intake and frozen routing
+
+An authorised programme records its fixed roster, input/spec/implementation
+references and normal eligibility decisions before execution. Use one verified
+catalogue-routing snapshot/index for compatible submissions, with generation/file
+witnesses and an atomic recheck at acceptance. Rebuild or update it only when its
+relevant dependencies change; a mutable trusted flag or stale index is insufficient.
+Freeze and publish each native request with its normal idempotency and scientific
+identity checks. The bounded writer transaction cannot contain a full catalogue
+scan, source reconstruction or statistical execution.
+
+Enqueue eligible requests without waiting for each prior request's calculation to
+finish. Bounded backpressure limits queued metadata/in-flight memory, not scientific
+scope. Preserve blocked candidates, excluded horizons and the exact approved
+roster/UUIDs. A repeated programme submission reconciles its existing receipts;
+it never invents new IDs or silently widens eligibility. Planning/registration and
+bundle grouping do not constitute P1 admission or a validated signal.
+
+### Concurrent phase lifecycle
+
+A coordinator creates claimable P1 tasks with explicit required artifact/view
+references. Pool workers may prepare missing inputs in their producer role and
+then run the existing P1 kernels in a consumer context. When a required build is
+owned elsewhere, the request is visibly waiting and worker capacity is released.
+If a qualified adapter requires Feature materialisation, retain its existing
+causal transformation/lineage contract as a distinct preparation task; publish
+derived Feature outputs through the broker's native storage protocol. A Target
+bundle cannot substitute for that work or broaden the Feature's source access.
+Raw source observations and immutable definitions remain read-only.
+Per-job phase/branch checkpoints and ownership distinguish actual preparation,
+queued work and statistical execution; a coordinator heartbeat alone is not
+running science.
+
+Within a paired request, complete all prescribed P1 branches and their durable
+admission/direction records before P2 sample access. A P2 task is eligible only for
+that request's admitted family/horizon relationships and current prechecks. Each
+P2 read validates its own authority even if another request already prepared the
+same Target series. Different requests may run P1 and admitted P2 concurrently.
+Retain all current P1/P2 periods, embargo/endpoint rules, evidence requirements,
+thresholds, exposure handling and scientific Failed/Unresolved semantics.
+
+Workers use isolated phase/job state and the original deterministic randomness
+contract. Scheduling order, process count, task retry, bundle ordering and memory
+cache hits cannot change a scientific result or its intended sample. Publication
+uses the fenced broker in Spec 10; ownership and scientific admission are different
+records. Native job success means all required authorised branches finished and
+were durably published, including normal scientific rejections. Infrastructure or
+input-integrity failures remain explicit operational blockers.
+
+### Compatibility and transition
+
+The new code has a new implementation fingerprint even if its statistical kernels
+are unchanged. Keep existing accepted jobs on their original executor. After the
+macro-completion gate, re-preflight unsubmitted programmes under the reviewed
+implementation; preserve every old request/attempt/result and source reference.
+Moving an accepted request requires the existing explicit compatibility/replay
+protocol, not a configuration change, UUID replacement or silent result reuse.
+No old held programme is resumed merely by merging this specification.
+
+Before rollout require Spec 10's concurrent publication/recovery tests and Spec
+28's original-verifier/window-view equivalence. Full local and hosted release
+checks, exact-commit package, qualified recovery coverage, permissions migration,
+backup/deployment coordination and controlled drain/restart remain release gates.
+The runbook must show phase-specific workloads, first preparation, input waits,
+warm reuse, admission delays, active computation and full programme elapsed time.
+Changing concurrency creates neither new research authorisation nor new scientific
+certification.

@@ -1,5 +1,15 @@
 # Specification index — foundation and bounded implementations
 
+> Planned 28 November 2026 worker-pool design: [10 Runtime, recovery and
+> storage](10_runtime_recovery_storage.md#planned-target-bundle-worker-pool)
+> owns atomic claims, fencing, concurrent execution, publication and crash recovery.
+> [28](28_shared_input_preparation.md#planned-worker-pool-amendment) defines workers
+> preparing reusable phase-safe Target series and exact per-job views;
+> [23](23_p1_p2_submit_execution.md#planned-target-bundle-execution) defines intake
+> and P1/P2 scheduling. Implementation waits for verified completion of both
+> authorised macro programmes. This is design only: current services, policies,
+> accepted requests and research authorisations remain unchanged.
+
 [28 Shared input preparation](28_shared_input_preparation.md) specifies external
 funding and phase-safe return-Target verification, immutable shared publications,
 per-job P2 admission, and research waiting/resume semantics.
