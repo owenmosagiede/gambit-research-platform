@@ -406,25 +406,18 @@ class NativeBroker:
                 db.commit()
 
     def _relations(self, original):
-        from research.paired_returns import branch_plan
-        plan = original['frozen_plan']; result = {}
-        families = plan.get('paired_returns', {}).get('families', ['price_return'])
-        for family in families:
-            branch = branch_plan(plan, family) if 'paired_returns' in plan else plan
-            for horizon in plan['horizons']:
-                body = {'recipe': branch['recipe'], 'scope': branch['scope'], 'mode': branch['mode'],
-                    'target_family': family, 'horizon': horizon, 'horizon_unit': 'scheduled_weekdays',
-                    'members': [m['instrument_id'] for m in branch['members']],
-                    'targets': [m['targets'][str(horizon)]['definition'] for m in branch['members']],
-                    'expected_direction': branch['intent']['expected_direction']}
-                if 'feature_application' in branch: body['feature_application'] = branch['feature_application']
-                value = record_value('relationship', body, body)
-                result[value['id']] = (value, branch)
-        return result
+        from services.worker_pool_phase import relationship_map
+        return relationship_map(original['frozen_plan'])
 
-    def _bound_record(self, kind, value, original, task):
+    def _relationship_context(self, original):
+        from services.worker_pool_phase import RelationshipContext
+        return RelationshipContext(original, lambda plan: self._relations(dict(original, frozen_plan=plan)))
+
+    def _bound_record(self, kind, value, original, task, *, relationship_context=None):
         from research.schedule import period_for
-        relations = self._relations(original); key, body = value['scientific_key'], value['body']
+        relations = (relationship_context.for_original(original) if relationship_context is not None
+                     else self._relations(original))
+        key, body = value['scientific_key'], value['body']
         def relationship(binding):
             match = relations.get(binding.get('id')) if isinstance(binding, dict) else None
             if match is None or ref(match[0]) != binding:
@@ -568,7 +561,7 @@ class NativeBroker:
             raise PoolConflict('Unqualified native publication role')
         original, job = self._research(task)
         self._local.publication_heads = self._authoritative_head(task['request_id'], job)
-        references = []
+        references = []; relationship_context = None
         for member in proposal['files']:
             if member['area'] != 'research': raise PoolConflict('Wrong native publication area')
             path = member['destination']; data = Path(member['sealed_path']).read_bytes()
@@ -613,7 +606,8 @@ class NativeBroker:
                 if record_kind == 'plan' and (value['body'] != original['frozen_plan']
                         or value['scientific_key'] != original['frozen_plan']):
                     raise PoolConflict('Worker changed its accepted plan')
-                self._bound_record(record_kind, value, original, task)
+                if relationship_context is None: relationship_context = self._relationship_context(original)
+                self._bound_record(record_kind, value, original, task, relationship_context=relationship_context)
             references.append(ref(value))
         return {'native_kind': kind, 'references': references}
 

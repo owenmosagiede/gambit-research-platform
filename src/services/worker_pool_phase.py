@@ -23,16 +23,38 @@ def relationships(plan):
             yield horizon, family, record_value('relationship', value, value), branch
 
 
-def phase_state(jobs, rid, *, results=None):
+def relationship_map(plan):
+    return {record['id']: (record, branch) for _, _, record, branch in relationships(plan)}
+
+
+class RelationshipContext:
+    """One trusted operation's immutable scope, never cached evidence or heads."""
+    def __init__(self, original, build):
+        self._request = original.get('request_id')
+        self._submission = original.get('record_sha256')
+        self._plan = deepcopy(original['frozen_plan'])
+        self._values = build(self._plan)
+
+    def for_original(self, original):
+        if (original.get('request_id') != self._request or original.get('record_sha256') != self._submission
+                or original['frozen_plan'] != self._plan):
+            raise PoolConflict('Relationship context differs from its verified request/submission/plan')
+        return self._values
+
+
+def phase_state(jobs, rid, *, results=None, relationship_context=None):
     """Verify original phase closures; no sample loading, reconstruction or kernel."""
     from research.direction import discovery_binding
     original = jobs._submission(rid); plan = original['frozen_plan']
+    relations = (relationship_context.for_original(original) if relationship_context is not None
+                 else relationship_map(plan))
     snapshot = getattr(jobs._execution_snapshot, 'value', None)
     bindings = jobs._read_job(rid).get('results', []) if results is None else results
     jobs._execution_snapshot.value = {'request_id': rid, 'results': deepcopy(bindings)}
     pending, missing, files = [], [], {}
     try:
-        for horizon, family, relationship, branch in relationships(plan):
+        for relationship, branch in relations.values():
+            horizon, family = relationship['body']['horizon'], relationship['body']['target_family']
             saved = jobs._saved_phase_result(rid, relationship, 'P1')
             if saved is None:
                 missing.append({'horizon': horizon, 'target_family': family}); continue

@@ -63,9 +63,9 @@ def _committed_refs(broker, task):
     return refs
 
 
-def _evidence(broker, original, task, bindings, files):
+def _evidence(broker, original, task, bindings, files, relationship_context):
     store, plan = broker.jobs.store, original['frozen_plan']
-    relations = broker._relations(original)
+    relations = relationship_context.for_original(original)
     records, links = {}, {}
     prefix = {value+'_': kind for kind, value in PREFIX.items()}
 
@@ -92,18 +92,18 @@ def _evidence(broker, original, task, bindings, files):
         elif kind == 'implementation':
             _require(value['body'] == original['implementation'], 'Foreign implementation reference')
         elif kind == 'link':
-            broker._bound_record(kind, value, original, task)
+            broker._bound_record(kind, value, original, task, relationship_context=relationship_context)
             visit('relationship', value['body']['relationship']); links[value['id']] = value
             for item in value['body']['trial_results']: visit('trial', item)
             for item in value['body']['admission_results']: visit('admission', item)
             for item in value['body']['validation_results']: visit('validation', item)
         elif kind == 'admission':
-            broker._bound_record(kind, value, original, task)
+            broker._bound_record(kind, value, original, task, relationship_context=relationship_context)
             first = visit('trial', value['body']['trial'])
             _require(first['body']['stage'] == 'P1' and value['body']['relationship'] == first['scientific_key']['relationship']
                      and value['body']['decision'] == first['body']['admission'], 'Admission projection differs from its P1')
         elif kind == 'validation':
-            broker._bound_record(kind, value, original, task)
+            broker._bound_record(kind, value, original, task, relationship_context=relationship_context)
             first = visit('trial', value['body']['discovery_trial'])
             _require(value['body']['relationship'] == first['scientific_key']['relationship'], 'Validation projection crosses discovery')
             if value['body'].get('evaluation_trial'):
@@ -144,11 +144,12 @@ def _link_evidence(value):
     return {digest(r) for name in ('trial_results', 'admission_results', 'validation_results') for r in value['body'][name]}
 
 
-def _result_links(broker, original, task, current, proposed, files):
+def _result_links(broker, original, task, current, proposed, files, relationship_context):
     _require(isinstance(proposed, list) and len(proposed) <= 2*len(original['frozen_plan']['horizons']), 'Invalid native result list')
     values, by_relation = [], {}
     for binding in proposed:
-        value = broker.jobs.store.resolve('link', binding); broker._bound_record('link', value, original, task)
+        value = broker.jobs.store.resolve('link', binding)
+        broker._bound_record('link', value, original, task, relationship_context=relationship_context)
         _watch(files, broker.jobs.store.path('link', value['id']))
         key = digest(value['body']['relationship'])
         _require(key not in by_relation, 'Duplicate result relationship')
@@ -296,11 +297,15 @@ def validate(broker, operation, payload, task, *, intent_id=None, recovery=False
              'attempt_id': task['attempt_id'], 'intent_id': intent_id, 'job': deepcopy(job),
              'files': files, 'proposed': deepcopy(job), 'exposure': None, 'replay': False, 'noop': False}
     proof['directories'] = {str(event_directory): directory_before}
+    def relations():
+        if 'relationship_context' not in proof:
+            proof['relationship_context'] = broker._relationship_context(original)
+        return proof['relationship_context']
     if (intent_id is not None and job.get('pool_commit_intent') == intent_id
             and job.get('pool_commit_sequence') == job['sequence'] and authoritative == job):
         proof['replay'] = True
         if operation == 'update' and payload.get('changes', {}).get('status') == 'succeeded':
-            state = phase_state(broker.jobs, task['request_id'], results=job['results'])
+            state = phase_state(broker.jobs, task['request_id'], results=job['results'], relationship_context=relations())
             _require(state['complete'], 'Recovered success lacks its full native closure'); files.update(state['file_witnesses'])
         return proof
     if job['status'] in TERMINAL:
@@ -324,7 +329,7 @@ def validate(broker, operation, payload, task, *, intent_id=None, recovery=False
         expected = branch_plan(plan, family) if family else plan
         _require(phase == task['phase'] and supplied == expected and h in plan['horizons'], 'Sample access leaves the frozen own phase')
         if phase == 'P2':
-            state = phase_state(broker.jobs, task['request_id'], results=job['results'])
+            state = phase_state(broker.jobs, task['request_id'], results=job['results'], relationship_context=relations())
             _require(state['p1_complete'], 'P2 access precedes the complete own P1 barrier'); files.update(state['file_witnesses'])
             authority = validate_admission(broker.root, plan, h,
                 requirement_kind='total_target_phase' if family == 'total_return' else 'spot_target_phase', request_id=task['request_id'],
@@ -365,11 +370,11 @@ def validate(broker, operation, payload, task, *, intent_id=None, recovery=False
             h = payload['horizon']; _require(type(h) is int and h in plan['horizons'], 'Unknown frozen horizon')
             for row in proposed['horizons']:
                 if row['horizon'] == h: row.update(deepcopy(changes))
-        _result_links(broker, original, task, job['results'], proposed['results'], files)
-        branches, links = _evidence(broker, original, task, [*job['results'], *proposed['results']], files)
+        _result_links(broker, original, task, job['results'], proposed['results'], files, relations())
+        branches, links = _evidence(broker, original, task, [*job['results'], *proposed['results']], files, relations())
         complete = proposed['status'] == 'succeeded'
         if complete or task['phase'] == 'P2' and proposed['status'] not in ('blocked','failed','cancelled'):
-            state = phase_state(broker.jobs, task['request_id'], results=proposed['results'])
+            state = phase_state(broker.jobs, task['request_id'], results=proposed['results'], relationship_context=relations())
             _require(state['complete'] if complete else state['p1_complete'], 'Success/P2 requires its complete native phase closure')
             files.update(state['file_witnesses'])
         proposed['horizons'] = _horizons(proposed['horizons'], job['horizons'], plan, branches, task, complete=complete)
@@ -485,6 +490,7 @@ def recover_native_projections(broker, *, task_ids=None, claim=None, process_ide
                  and task['body']['submission_sha256'] == original['record_sha256']]
         if not tasks: continue
         task = next((value for value in tasks if value['phase'] == 'P2'), tasks[0])
+        relationship_context = broker._relationship_context(original)
         by_relation, order = {}, []
         candidates = list(job['results'])
         for value in tasks:
@@ -492,7 +498,7 @@ def recover_native_projections(broker, *, task_ids=None, claim=None, process_ide
                               if binding.get('id', '').startswith(PREFIX['link']+'_'))
         for binding in candidates:
             link = broker.jobs.store.resolve('link', binding)
-            broker._bound_record('link', link, original, task)
+            broker._bound_record('link', link, original, task, relationship_context=relationship_context)
             key = digest(link['body']['relationship'])
             if key not in by_relation:
                 by_relation[key] = link; order.append(key); continue
@@ -512,7 +518,8 @@ def recover_native_projections(broker, *, task_ids=None, claim=None, process_ide
         payload = {'request_id': rid, 'changes': {'results': merged}}
         proof = validate(broker, 'update', payload, task, intent_id=intent_id, recovery=True)
         # All accepted available closures are verified outside serial guards.
-        state = phase_state(broker.jobs, rid, results=merged)
+        state = phase_state(broker.jobs, rid, results=merged,
+                            relationship_context=proof.get('relationship_context') or relationship_context)
         proof['files'].update(state['file_witnesses'])
         with broker._writer(), broker.registry.guard() as guard:
             db = guard.connection; broker.registry._coordinator(db)
