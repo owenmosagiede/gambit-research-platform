@@ -1,9 +1,14 @@
 """A benchmark roster must contain distinct native hypotheses, not UUID aliases."""
 import json
+from contextlib import redirect_stderr
+import io
+import os
 from pathlib import Path
 import sys
+import shutil
 from tempfile import TemporaryDirectory
 import unittest
+from unittest.mock import patch
 from uuid import uuid4
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'tools'))
@@ -15,6 +20,35 @@ from data.transformations.registry import Registry
 
 
 class PoolBenchmarkFixtureTests(unittest.TestCase):
+    def test_lineage_is_explicit_for_fixture_and_every_case_environment(self):
+        with TemporaryDirectory(prefix='gambit-worker-pool-benchmark-') as folder:
+            root = Path(folder).resolve(); observed = []
+            def generation(destination, *, jobs):
+                observed.append(os.environ['GAMBIT_FX_LINEAGE_STORAGE'])
+                return {'requests': jobs, 'fixture_sha256': 'a' * 64}
+            for mode in ('loose', 'packed_v1'):
+                with patch.dict(os.environ, {'GAMBIT_FX_LINEAGE_STORAGE': 'caller-value'}), \
+                        patch.object(worker_pool_fixture, 'generate', side_effect=generation):
+                    summary = benchmark_worker_pool._generate_fixture(root/'template', jobs=20, lineage=mode)
+                    self.assertEqual(os.environ['GAMBIT_FX_LINEAGE_STORAGE'], 'caller-value')
+                self.assertEqual(summary['lineage_storage_mode'], mode)
+                environment = benchmark_worker_pool._case_environment(root, lineage=mode,
+                    environment={'PATH': '/bin', 'GAMBIT_FX_LINEAGE_STORAGE': 'caller-value'})
+                self.assertEqual(environment['GAMBIT_FX_LINEAGE_STORAGE'], mode)
+            self.assertEqual(observed, ['loose', 'packed_v1'])
+        self.assertEqual(benchmark_worker_pool._arguments(['--output', 'report.json']).lineage, 'packed_v1')
+
+    def test_invalid_lineage_is_rejected_before_fixture_or_case_setup(self):
+        with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as rejected:
+            benchmark_worker_pool._arguments(['--output', 'report.json', '--lineage', 'unknown'])
+        self.assertEqual(rejected.exception.code, 2)
+        with patch.object(worker_pool_fixture, 'generate') as generated:
+            with self.assertRaises(ValueError):
+                benchmark_worker_pool._generate_fixture(Path('/unused'), jobs=20, lineage='unknown')
+            generated.assert_not_called()
+        with self.assertRaises(ValueError):
+            benchmark_worker_pool._case_environment(Path('/unused'), lineage='unknown')
+
     def assert_approved_roster(self, root, count):
         bundle = json.loads((root / 'worker-pool-fixture.json').read_bytes())
         self.assertEqual(len(bundle['recipes']), count)
@@ -99,13 +133,34 @@ class PoolBenchmarkFixtureTests(unittest.TestCase):
         with TemporaryDirectory(prefix='gambit-worker-pool-benchmark-') as folder:
             base = Path(folder).resolve()
             template = base / 'template'
-            worker_pool_fixture.generate(template, jobs=2)
-            report = benchmark_worker_pool._case(template, 'native', 1, base / 'report.json', 60)
-            self.assertEqual(report['completed_requests'], 2)
-            self.assertEqual(len(report['scientific_closures']), 2)
-            self.assertGreater(report['completed_requests_per_hour'], 0)
-            self.assertFalse(report['production_capacity_qualified'])
-            self.assertFalse(report['production_data_used'])
+            benchmark_worker_pool._generate_fixture(template, jobs=2, lineage='packed_v1')
+            def stored(root):
+                packs = len(list((root/'storage/catalog/lineage_packs').glob('*.json')))
+                loose = sum(json.loads(path.read_bytes()).get('record_type') == 'fx_feature_lineage_record'
+                    for path in (root/'storage/catalog/lineage').glob('*/manifest.json'))
+                return packs, loose
+            before_packs, before_loose = stored(template); reports = []
+            for mode in ('loose', 'packed_v1'):
+                case_base = base/mode; case_template = case_base/'template'
+                shutil.copytree(template, case_template)
+                report = benchmark_worker_pool._case(case_template, 'native', 1, case_base/'report.json', 60, lineage=mode)
+                self.assertEqual(report['completed_requests'], 2)
+                self.assertEqual(len(report['scientific_closures']), 2)
+                self.assertGreater(report['completed_requests_per_hour'], 0)
+                self.assertEqual(report['lineage_storage_mode'], mode)
+                self.assertEqual(report['measurement_scope'], 'cold_full_batch')
+                self.assertEqual(report['observer_poll_interval_seconds'], 0.5)
+                self.assertGreaterEqual(report['observer_thread_cpu_seconds'], 0)
+                self.assertLessEqual(report['observer_thread_cpu_seconds'], report['coordinator_cpu_seconds'])
+                self.assertFalse(report['production_capacity_qualified'])
+                self.assertFalse(report['production_data_used'])
+                packs, loose = stored(case_base/'native')
+                if mode == 'packed_v1':
+                    self.assertGreater(packs, before_packs); self.assertEqual(loose, before_loose)
+                else:
+                    self.assertEqual(packs, before_packs); self.assertGreater(loose, before_loose)
+                reports.append(report)
+            self.assertEqual(reports[0]['scientific_closures'], reports[1]['scientific_closures'])
 
 
 if __name__ == '__main__':

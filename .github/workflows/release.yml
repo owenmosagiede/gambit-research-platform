@@ -29,7 +29,7 @@ jobs:
       - name: Require exact saved-science equivalence before packaging
         run: python tools/benchmark_shared_inputs.py --baseline-ref c4ee0e8b26605cc042ea8e42cafe27b438798d5f --output shared-input-equivalence.json
       - name: Require native and pooled science equivalence before packaging
-        run: python tools/benchmark_worker_pool.py --workers 1,4,8,16,20 --jobs 20 --output worker-pool-equivalence.json
+        run: python tools/benchmark_worker_pool.py --workers 1,4,8,16,20 --jobs 20 --lineage packed_v1 --output worker-pool-equivalence.json
       - name: Package verified source
         run: python tools/release_bundle.py build --output dist/gambit-${{ github.sha }}.tar.gz
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4

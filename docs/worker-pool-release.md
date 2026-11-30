@@ -56,12 +56,23 @@ Compare native serial and phased/concurrent complete scientific closures, not
 only numerical kernels or another reader of the same new cache. Preserve source,
 policy, recipe, pair, horizon, phase and version identities.
 
-On qualified Linux, `tools/benchmark_worker_pool.py --output REPORT.json` prepares
+On qualified Linux, `tools/benchmark_worker_pool.py --lineage packed_v1 --output REPORT.json` prepares
 its own synthetic source-only copy and measures native serial execution against
 pool sizes 1, 4, 8, 16 and 20. Each case has the same distinct-recipe roster and a
 fresh process/store. The report separates startup/intake from first submission to
 verified completion, records P1/P2 outcome mix, CPU, maximum process RSS, I/O block
-counts, task counts and scientific closure hashes. The small synthetic fixture
+counts, task counts and scientific closure hashes. Lineage storage is explicitly
+selected for fixture creation and both native/pool cases, and recorded in the
+report; `packed_v1` is the default, with `--lineage loose` available for comparison.
+This is a cold full-batch measurement. Each pool size starts with an empty shared
+shelf; verified reuse within the batch is included, and there is no separate warm
+throughput case. Report the independently measured warm-view reuse evidence
+separately. Both paths poll completion every 0.5 seconds; elapsed time includes
+up to one nominal interval of sampling delay. The report records the observer
+thread's CPU spent checking health and job states. Total coordinator CPU still
+includes that observer; no estimated overhead is subtracted from the measurement.
+The per-process RSS figures do not measure aggregate concurrent memory
+or qualify a twenty-worker host. The small synthetic fixture
 is not a production throughput estimate or a host sizing guarantee. Record the
 same measurements on a representative eligible frozen workload, including cold
 preparation and verified warm reuse, before raising production concurrency.

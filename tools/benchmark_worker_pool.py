@@ -23,6 +23,32 @@ import uuid
 from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
+LINEAGE_MODES = ('loose', 'packed_v1')
+OBSERVER_POLL_SECONDS = 0.5
+
+
+def _lineage(value):
+    if value not in LINEAGE_MODES:
+        raise ValueError('Choose explicit loose or packed_v1 lineage storage')
+    return value
+
+
+def _generate_fixture(destination, *, jobs, lineage):
+    from worker_pool_fixture import generate
+    lineage = _lineage(lineage)
+    with patch.dict(os.environ, {'GAMBIT_FX_LINEAGE_STORAGE': lineage}):
+        result = generate(destination, jobs=jobs)
+    return dict(result, lineage_storage_mode=lineage)
+
+
+def _case_environment(source, *, lineage, environment=None):
+    environment = os.environ if environment is None else environment
+    env = {key: environment[key] for key in ('PATH', 'SYSTEMROOT', 'TMPDIR', 'LANG') if key in environment}
+    env.update(PYTHONPATH=os.pathsep.join(str(source / p) for p in ('src', 'tests', 'tools')),
+        PYTHONDONTWRITEBYTECODE='1', GAMBIT_ISOLATED_TEST='1', OPENBLAS_NUM_THREADS='1',
+        OMP_NUM_THREADS='1', MKL_NUM_THREADS='1', BLIS_NUM_THREADS='1', NUMEXPR_NUM_THREADS='1',
+        GAMBIT_FX_LINEAGE_STORAGE=_lineage(lineage))
+    return env
 
 
 def _write(path, value):
@@ -44,12 +70,14 @@ def _pool_failures(root):
     return [{'kind':kind,'descriptor':desc,'failure':json.loads(body)} for kind,desc,body in rows]
 
 
-def _case(template, mode, workers, output, timeout):
+def _case(template, mode, workers, output, timeout, *, lineage='packed_v1'):
     from worker_pool_fixture import bind, context
     from runtime.research_jobs import ResearchJobs, implementation
     from research.store import read_json
     from research_benchmark_closure import capture_closure
+    from data.lineage_packs import storage_mode
 
+    lineage = _lineage(lineage)
     template = template.resolve()
     if (not any(p.name.startswith('gambit-worker-pool-benchmark-') for p in template.parents)
             or template.name != 'template' or mode not in ('native', 'pool')):
@@ -65,7 +93,9 @@ def _case(template, mode, workers, output, timeout):
         'gambit-isolated-pool:' + row['recipe']['id']))) for row in bundle['recipes']]
     shared_directory = str(root.parent / (root.name + '-shared')) if mode == 'pool' else ''
     startup = time.perf_counter()
-    with patch.dict(os.environ, {'GAMBIT_SHARED_INPUTS_DIR': shared_directory}), context(root):
+    with patch.dict(os.environ, {'GAMBIT_SHARED_INPUTS_DIR': shared_directory,
+            'GAMBIT_FX_LINEAGE_STORAGE': lineage}), context(root):
+        selected_lineage = storage_mode()
         if mode == 'native':
             jobs = ResearchJobs(root)
         else:
@@ -83,24 +113,29 @@ def _case(template, mode, workers, output, timeout):
                 if not created:
                     raise AssertionError('Distinct fixture recipes unexpectedly deduplicated')
             intake_seconds = time.perf_counter() - started
+            observer_cpu_seconds = 0.0
             while True:
-                health = jobs.health()
-                if health['state'] == 'failed':
-                    raise AssertionError('Isolated coordinator failed: ' + json.dumps(health))
-                if getattr(jobs, '_paused_reason', None):
-                    raise AssertionError('Isolated coordinator paused: ' + jobs._paused_reason)
-                states = [read_json(jobs._job_path(r['request_id'])) for r in requests]
-                failed = [s for s in states if s['status'] in ('failed', 'blocked', 'cancelled')]
-                if failed:
-                    raise AssertionError('Isolated benchmark stopped: ' + json.dumps({
-                        'jobs': [{'request_id': s['request_id'], 'status': s['status'],
-                          'blockers': s.get('blockers'), 'error': s.get('error')} for s in failed],
-                        'operational_failures': _pool_failures(root)}))
-                if all(s['status'] == 'succeeded' for s in states):
-                    break
-                if time.perf_counter() - started > timeout:
-                    raise TimeoutError('Isolated pool benchmark exceeded its bounded execution time')
-                time.sleep(.05)
+                observing = time.thread_time()
+                try:
+                    health = jobs.health()
+                    if health['state'] == 'failed':
+                        raise AssertionError('Isolated coordinator failed: ' + json.dumps(health))
+                    if getattr(jobs, '_paused_reason', None):
+                        raise AssertionError('Isolated coordinator paused: ' + jobs._paused_reason)
+                    states = [read_json(jobs._job_path(r['request_id'])) for r in requests]
+                    failed = [s for s in states if s['status'] in ('failed', 'blocked', 'cancelled')]
+                    if failed:
+                        raise AssertionError('Isolated benchmark stopped: ' + json.dumps({
+                            'jobs': [{'request_id': s['request_id'], 'status': s['status'],
+                              'blockers': s.get('blockers'), 'error': s.get('error')} for s in failed],
+                            'operational_failures': _pool_failures(root)}))
+                    complete = all(s['status'] == 'succeeded' for s in states)
+                    if not complete and time.perf_counter() - started > timeout:
+                        raise TimeoutError('Isolated pool benchmark exceeded its bounded execution time')
+                finally:
+                    observer_cpu_seconds += time.thread_time() - observing
+                if complete: break
+                time.sleep(OBSERVER_POLL_SECONDS)
             verified = [jobs.get(r['request_id']) for r in requests]
             elapsed = time.perf_counter() - started
             draining = time.perf_counter()
@@ -128,6 +163,9 @@ def _case(template, mode, workers, output, timeout):
             def cpu(before, after):
                 return after.ru_utime + after.ru_stime - before.ru_utime - before.ru_stime
             return {'mode': mode, 'workers': workers, 'completed_requests': len(verified),
+                'lineage_storage_mode': selected_lineage, 'measurement_scope': 'cold_full_batch',
+                'observer_poll_interval_seconds': OBSERVER_POLL_SECONDS,
+                'observer_thread_cpu_seconds': observer_cpu_seconds,
                 'fixture_source_dates': bundle['source_dates'],
                 'fixture_sha256': hashlib.sha256((root / 'worker-pool-fixture.json').read_bytes()).hexdigest(),
                 'boundary_marker_sha256': boundary['marker_sha256'],
@@ -149,21 +187,26 @@ def _case(template, mode, workers, output, timeout):
             jobs.close()
 
 
-def main():
+def _arguments(argv=None):
     parser = argparse.ArgumentParser()
     parser.add_argument('--output', type=Path, required=True)
     parser.add_argument('--workers', default='1,4,8,16,20')
     parser.add_argument('--jobs', type=int, default=20)
     parser.add_argument('--timeout-seconds', type=float, default=1800)
+    parser.add_argument('--lineage', choices=LINEAGE_MODES, default='packed_v1')
     parser.add_argument('--isolated-case', choices=('native', 'pool'))
     parser.add_argument('--template', type=Path)
     parser.add_argument('--case-workers', type=int)
-    args = parser.parse_args()
+    return parser.parse_args(argv)
+
+
+def main():
+    args = _arguments()
     if sys.platform != 'linux':
         raise SystemExit('Pool execution qualification requires Linux confinement; no unconfined fallback')
     if args.isolated_case:
         _write(args.output, _case(args.template, args.isolated_case, args.case_workers,
-                                 args.output, args.timeout_seconds))
+                                 args.output, args.timeout_seconds, lineage=args.lineage))
         return
     if (ROOT / 'storage').exists():
         raise SystemExit('Run the public benchmark from a source-only checkout')
@@ -184,12 +227,8 @@ def main():
         sys.path[:0] = [str(source / 'tools'), str(source / 'src'), str(source / 'tests')]
         from run_release_checks import seed_registry
         seed_registry(source)
-        from worker_pool_fixture import generate
-        fixture = generate(base / 'template', jobs=args.jobs)
-        env = {key: os.environ[key] for key in ('PATH', 'SYSTEMROOT', 'TMPDIR', 'LANG') if key in os.environ}
-        env.update(PYTHONPATH=os.pathsep.join(str(source / p) for p in ('src', 'tests', 'tools')),
-            PYTHONDONTWRITEBYTECODE='1', GAMBIT_ISOLATED_TEST='1', OPENBLAS_NUM_THREADS='1',
-            OMP_NUM_THREADS='1', MKL_NUM_THREADS='1', BLIS_NUM_THREADS='1', NUMEXPR_NUM_THREADS='1')
+        fixture = _generate_fixture(base / 'template', jobs=args.jobs, lineage=args.lineage)
+        env = _case_environment(source, lineage=args.lineage)
         cases = []
         for mode, count in [('native', 1), *(('pool', n) for n in workers)]:
             path = base / (mode + '-' + str(count) + '.json')
@@ -205,20 +244,24 @@ def main():
             try:
                 subprocess.run([sys.executable, '-B', str(case_root / 'tools/benchmark_worker_pool.py'),
                     '--isolated-case', mode, '--case-workers', str(count), '--template', str(base / 'template'),
+                    '--lineage', args.lineage,
                     '--timeout-seconds', str(args.timeout_seconds), '--output', str(path)],
                     cwd=case_root, env=case_env, check=True)
             except subprocess.CalledProcessError as error:
                 _write(args.output, {'schema': 'gambit_worker_pool_benchmark_v1', 'success': False,
+                    'lineage_storage_mode': args.lineage, 'measurement_scope': 'cold_full_batch',
                     'fixture': fixture, 'completed_cases': cases, 'failed_case': {'mode': mode,
                         'workers': count, 'returncode': error.returncode}, 'production_data_used': False})
                 raise
             cases.append(json.loads(path.read_bytes()))
             _write(args.output, {'schema': 'gambit_worker_pool_benchmark_v1', 'success': False,
+                'lineage_storage_mode': args.lineage, 'measurement_scope': 'cold_full_batch',
                 'state': 'running', 'fixture': fixture, 'completed_cases': cases,
                 'production_data_used': False})
         expected = cases[0]['scientific_closures']
         equivalent = all(case['scientific_closures'] == expected for case in cases)
         report = {'schema': 'gambit_worker_pool_benchmark_v1', 'success': equivalent,
+            'lineage_storage_mode': args.lineage, 'measurement_scope': 'cold_full_batch',
             'fixture': fixture, 'host_logical_cpus': os.cpu_count(), 'cases': cases,
             'scientific_equivalence': equivalent, 'production_data_used': False,
             'production_capacity_qualified': False,

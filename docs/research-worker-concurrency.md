@@ -1,11 +1,13 @@
 # Two research workers
 
-> Installed bounded mode only. The planned target-bundle worker pool is specified
-> in [10](../specs/10_runtime_recovery_storage.md#planned-target-bundle-worker-pool),
+> The installed bounded mode below remains unchanged. The target-bundle worker
+> pool is implemented as a default-off candidate being qualified under
+> [10](../specs/10_runtime_recovery_storage.md#planned-target-bundle-worker-pool),
 > [28](../specs/28_shared_input_preparation.md#planned-worker-pool-amendment) and
 > [23](../specs/23_p1_p2_submit_execution.md#planned-target-bundle-execution).
-> It is not implemented. The current two-worker switch below does not enable
-> twenty workers or arbitrary paired-return concurrency.
+> See [controlled worker-pool qualification and release](worker-pool-release.md).
+> The current two-worker switch below does not enable twenty workers or arbitrary
+> paired-return concurrency.
 
 The research service defaults to one worker. To use two, set
 `GAMBIT_RESEARCH_WORKERS=2` for the service. Leave one coordinator per
@@ -33,14 +35,16 @@ To return to one worker, drain the coordinator, remove the parallel setting
 and restart the service. Successful trials and queued requests stay in the
 same store.
 
-## Planned target-bundle pool: capacity and rollout
+## Target-bundle implementation candidate: capacity and rollout
 
-This section records an implementation/qualification plan, not commands to run
-against production. The user deferred implementation until both named macro
-programmes in Spec 10 have native-verified full completion. Leave their workers,
-preparers, submission controllers, frozen plans and original executors untouched.
-Do not automatically start implementation, deploy, resume the held cross-asset
-programme or buy/resize a server when that gate becomes true.
+This section records qualification and rollout requirements, not commands to run
+against production. Both prerequisite macro programmes have native-verified full
+completion: 20 annual-change and 229 core/trade requests. The user then authorised
+implementation. The default-off candidate is being qualified; installed services
+remain unchanged and further research programmes remain held. Preserve the completed
+programmes' frozen plans, original executors and saved results. Meeting the macro
+completion gate does not automatically deploy the candidate, resume the held
+cross-asset programme or authorise buying/resizing a server.
 
 ### Resource and scheduling configuration
 
@@ -72,7 +76,7 @@ and data-version checks, cancellation and publication rules remain required.
 
 ### Qualification and operating evidence
 
-First implement/test the claim registry, fenced commit broker, series/views,
+Qualify the implemented claim registry, fenced commit broker, series/views,
 batched routing and role/permission changes in isolation. No production statistical
 experiment is a load test without separate research authorisation. Require the
 one-worker/multi-worker parity, crash, cancellation, phase/admission, corruption,
