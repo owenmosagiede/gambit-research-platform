@@ -13,6 +13,13 @@ import shutil
 from unittest.mock import patch
 
 
+# Preserve the original prefix for existing one/four-request qualifications.
+# Every continuation is an existing approved native operator and daily grid.
+OPERATORS = ('TR_BASE_change_diff', 'TR_BASE_vol_downside', 'TR_BASE_distribution_skew',
+             'TR_BASE_smooth_ew_change', 'TR_BASE_trend_ma_distance', 'TR_BASE_trend_ema_distance',
+             'TR_BASE_trend_slope', 'TR_BASE_trend_slope_tstat', 'TR_BASE_momentum_skip_diff')
+
+
 def _bytes(value):
     return json.dumps(value, sort_keys=True, separators=(',', ':'), allow_nan=False).encode() + b'\n'
 
@@ -23,6 +30,7 @@ def generate(destination, *, jobs=20):
     from data.transformations.identity import reference
     from data.transformations.registry import Registry
     from research.feature_applications import install_binding, PER_MEMBER
+    from test_feature_store import _copy_metadata_closure
     from test_paired_returns import PairedTests
 
     if type(jobs) is not int or not 1 <= jobs <= 40:
@@ -34,9 +42,11 @@ def generate(destination, *, jobs=20):
     fixture.setUp()
     try:
         f = fixture.fixture
+        approved = Registry(Path(__file__).resolve().parents[1])
+        _copy_metadata_closure(fixture.root, [approved.operator(name) for name in OPERATORS[3:]])
         registry = Registry(fixture.root)
         recipes = []
-        for name in ('TR_BASE_change_diff', 'TR_BASE_vol_downside', 'TR_BASE_distribution_skew'):
+        for name in OPERATORS:
             entry = registry.operator(name)
             grid = entry['body']['execution_contract']['grid_profile']
             for parameters in registry.enumerate_grid(entry, 'daily', grid, max_combinations=10000):
