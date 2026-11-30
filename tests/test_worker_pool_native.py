@@ -8,6 +8,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 import os
+import threading
 import shutil
 import unittest
 from unittest.mock import patch
@@ -92,6 +93,74 @@ class NativeFeaturePoolTests(unittest.TestCase):
         intents=self.registry.snapshot()['commit_intents'];self.assertTrue(intents);self.assertTrue(all(i['state']=='committed' for i in intents))
         self.assertEqual(any(i['proposal']['metadata'].get('native_kind')=='feature_lineage_pack' for i in intents),os.environ.get('GAMBIT_FX_LINEAGE_STORAGE')=='packed_v1')
         self.assertTrue(self.authorities)
+
+    def test_parallel_native_implementation_blobs_share_exact_existing_bytes_without_retry(self):
+        from runtime.worker_pool_broker import witness
+        second_plan=inputs.resolve_plan(self.root,dict(self.fixture.intent,expected_direction='NEGATIVE'),self.fixture.profile)
+        self.assertNotEqual(second_plan['plan_id'],self.plan['plan_id'])
+        other_request='second-native-feature'
+        authority={'plan':second_plan,'request_id':other_request,'horizon':1,'admission':None}
+        desc=features.requirement(self.root,second_plan,'P1',1,IMPL,request_id=other_request)
+        self.registry.register_worker('second','second-session',implementation=IMPL,host_boot_id='isolated',
+            process_identity={'pid':os.getpid(),'start':'second'})
+        task=self.registry.add_task(kind='preparation',artifact_key=key_for(desc),attempt_id='second-build',
+            body={'descriptor':desc,'authority':authority})
+        claim=self.registry.claim('second','second-session',task)
+        other=self.base/'other-worker';other.mkdir(mode=0o700);self.broker.worker_staging['second']=other
+        oracle=self.base/'implementation-oracle';shutil.copytree(self.root,oracle)
+        recipe=self.fixture.fx.feature['body']['recipe']
+        expected=fx_feature_store._implementation(FeatureStore(oracle),recipe)
+        paths=[f"storage/payloads/sha256/{m['blob_sha256'][:2]}/{m['blob_sha256']}.{m['format']}"
+               for m in expected['code_artifacts']]
+        destination=next(path for path in paths if not (self.root/path).exists())
+        prepared=threading.Event();release=threading.Event();errors=[];results={};winner=[]
+        original_prepare=self.broker._prepare_install;parent=self;local=threading.local()
+        def prepare(proposal,**options):
+            value=original_prepare(proposal,**options)
+            if proposal['claim']['task_id']==self.task and proposal['files'][0]['destination']==destination:
+                self.assertIsNone(value['members'][0]['existing']);prepared.set()
+                if not release.wait(20):raise AssertionError('Native implementation race was not released')
+            return value
+        class RPC:
+            def __init__(self,own):self.claim=own
+            def call(self,operation,payload):
+                value=parent.native.handle(operation,payload,self.claim)
+                if (self.claim['task_id']==claim['task_id'] and operation=='publish_files'
+                        and payload['files'][0]['destination']==destination):
+                    winner.append(witness(parent.root/destination));release.set()
+                return value
+        class Channels:
+            def publish(self,*args,**options):return local.channel.publish(*args,**options)
+        channels=[WorkerChannel(RPC(self.claim),self.worker),WorkerChannel(RPC(claim),other)]
+        def run(index):
+            local.channel=channels[index]
+            try:results[index]=fx_feature_store._implementation(FeatureStore(self.root),recipe)
+            except BaseException as exc:errors.append(exc);release.set()
+        def evidence(root,request_id):
+            return ({'frozen_plan':second_plan if request_id==other_request else self.plan},
+                    {'status':'waiting_inputs','cancel_requested':False})
+        # Both real native constructors use the producer publication hook. The
+        # local transport keeps the coordinator's actual Feature writer enabled;
+        # production has separate confined producer and coordinator processes.
+        with patch('runtime.input_preparation._job_evidence',side_effect=evidence), \
+                features.brokered_features(self.root,Channels()), \
+                patch.object(FeatureStore,'writer',self.original_writers[1]), \
+                patch.object(self.broker,'_prepare_install',side_effect=prepare):
+            first=threading.Thread(target=run,args=(0,));second=threading.Thread(target=run,args=(1,))
+            first.start()
+            try:
+                self.assertTrue(prepared.wait(20));second.start();first.join(30);second.join(30)
+            finally:
+                release.set();first.join(5)
+                if second.ident is not None:second.join(5)
+        self.assertFalse(first.is_alive());self.assertFalse(second.is_alive());self.assertEqual(errors,[])
+        self.assertEqual(results,{0:expected,1:expected});self.assertEqual(len(winner),1)
+        intents=self.registry.snapshot()['commit_intents'];self.assertTrue(all(i['state']=='committed' for i in intents))
+        raced=next(i for i in intents if i['task_id']==self.task and i['proposal']['files'][0]['destination']==destination)
+        item=raced['proposal']['installation']['members'][0]
+        self.assertEqual(item['existing'],winner[0]);self.assertNotEqual(item['candidate_witness'][:2],winner[0][:2])
+        self.assertEqual(witness(self.root/destination),winner[0]);self.assertEqual(list(self.broker.staging.iterdir()),[])
+        self.assertEqual(len(intents),2*(len(expected['code_artifacts'])+len(expected['environment_artifacts'])))
 
     def test_loose_native_lineage_has_same_prepared_samples_and_original_identities(self):
         with patch.dict(os.environ,GAMBIT_FX_LINEAGE_STORAGE='loose'):

@@ -287,6 +287,29 @@ class Broker:
             _fsync_directory(self.staging/proposal['id'])
         return prepared
 
+    def _refresh_installation(self, proposal, prepared):
+        """Adopt an equal immutable file installed during parallel validation.
+
+        Caller holds the native publication guard, before the registry fence.
+        Only a changed destination proof needs another bounded content hash.
+        Atomic shared-input trees retain their single-claim publication rules.
+        """
+        if 'tree' in proposal:return
+        for member,item in zip(proposal['files'],prepared['members']):
+            path=_contained(self.destinations[member['area']],member['destination'])
+            before=witness(path) if path.exists() else None
+            if before==item['existing']:continue
+            if before is None:
+                raise PoolConflict('An existing immutable publication disappeared during validation')
+            content=hash_file(path)
+            if witness(path)!=before:
+                raise PoolConflict('Destination changed while revalidating immutable publication')
+            if content!=(member['sha256'],member['bytes']):
+                prepared['conflict']='Conflicting bytes under immutable scientific identity'
+            # Keep the exact unused private candidate and its original witness
+            # in the durable journal. Only committed retirement may remove it.
+            item['existing']=before
+
     def _candidate_path(self,proposal,member,item):
         """Only the exact journalled candidate inside its owning private seal."""
         candidate=item.get('candidate')
@@ -325,11 +348,20 @@ class Broker:
             path=self._candidate_path(proposal,member,item)
             if path is not None and (path.exists() or path.is_symlink()):
                 current=witness(path);expected=item['candidate_witness'];info=path.lstat()
-                # link(2) necessarily changes ctime. Retain stable inode/size/
-                # mtime plus exact content/mode and the accepted final alias.
-                if (current[:4]!=expected[:4] or info.st_uid!=os.geteuid()
+                if item['existing'] is not None:
+                    # Another producer installed identical immutable bytes before
+                    # our fence. This candidate was never linked into authority;
+                    # its full original witness and the adopted final proof stay
+                    # exact, including ctime, through committed retirement.
+                    unchanged=(current==expected and destination.exists()
+                        and witness(destination)==item['existing'])
+                else:
+                    # link(2) necessarily changes ctime. Retain stable inode/
+                    # size/mtime plus the accepted final hardlink alias.
+                    unchanged=(current[:4]==expected[:4] and destination.exists()
+                        and witness(destination)[:2]==current[:2])
+                if (not unchanged or info.st_uid!=os.geteuid()
                         or stat.S_IMODE(info.st_mode)!=member['mode']
-                        or not destination.exists() or witness(destination)[:2]!=current[:2]
                         or hash_file(path)!=(member['sha256'],member['bytes'])):
                     raise PoolConflict('Committed installation candidate changed; retained for review')
                 candidates.append((path,current))
@@ -433,10 +465,11 @@ class Broker:
         validated=validate(proposal,task)
         self._sealed_unchanged(proposal,full=True)
         prepared=self._prepare_install(proposal)
-        proposal['installation']=prepared
-        proposal['validated']=validated
-        proposal['sha256']=identity({k:v for k,v in proposal.items() if k!='sha256'})
         with publication_guard() if publication_guard else nullcontext():
+            self._refresh_installation(proposal,prepared)
+            proposal['installation']=prepared
+            proposal['validated']=validated
+            proposal['sha256']=identity({k:v for k,v in proposal.items() if k!='sha256'})
             with self.registry.guard() as guard:
                 task=guard.verify(claim)
                 previous=_decode(guard.connection.execute('SELECT * FROM commit_intents WHERE id=?',(intent_id,)).fetchone())

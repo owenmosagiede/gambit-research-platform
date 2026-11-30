@@ -1,12 +1,14 @@
 """Durable committed-only staging retirement and exact candidate recovery."""
 from contextlib import contextmanager
 import json
+import hashlib
+import fcntl
 import threading
 from pathlib import Path
 import unittest
 from unittest.mock import patch
 
-from runtime.worker_pool_broker import PoolConflict,witness
+from runtime.worker_pool_broker import PoolConflict,StaleClaim,witness
 import test_worker_pool_broker as original
 
 
@@ -162,6 +164,154 @@ class RetirementTests(unittest.TestCase):
             self.publish()
         self.assertEqual([witness(p) for p in finals],before);self.assertEqual([p.read_bytes() for p in finals],[b'rows',b'{}'])
         self.assertEqual(self.seals(),[]);self.assertEqual(self.candidates(),[])
+
+    def race_with_other_file(self, data=b'original', *, crash_after_commit=False, crash_point=None):
+        """Freeze our absent-destination proof, then finish another publisher."""
+        from data.feature_store import FeatureStore
+        with FeatureStore(self.root).writer():pass
+        other=self.root/'other-worker';other.mkdir()
+        source=other/'rows';source.write_bytes(data)
+        self.broker.worker_staging['b']=other
+        task=self.registry.add_task(kind='research',request_id='other',phase='P1',attempt_id='other')
+        claim=self.registry.claim('b','b-session',task)
+        files=[dict(self.files[0],source=str(source),sha256=hashlib.sha256(data).hexdigest(),bytes=len(data))]
+        prepared=threading.Event();release=threading.Event();errors=[];results=[]
+        original_prepare=self.broker._prepare_install
+        def prepare(proposal,**options):
+            value=original_prepare(proposal,**options)
+            if proposal['claim']['task_id']==self.claim['task_id']:
+                self.assertIsNone(value['members'][0]['existing'])
+                prepared.set()
+                if not release.wait(10):raise AssertionError('Equal-race fixture was not released')
+            return value
+        def run():
+            try:results.append(self.publish(publication_guard=lambda:FeatureStore(self.root).writer()))
+            except BaseException as exc:errors.append(exc)
+        with patch.object(self.broker,'_prepare_install',side_effect=prepare):
+            thread=threading.Thread(target=run);thread.start()
+            try:
+                self.assertTrue(prepared.wait(10))
+                self.broker.publish(claim,files,validate=original.native_validate,
+                    acknowledge=self.args['acknowledge'],metadata={'artifact':'other'},
+                    publication_guard=lambda:FeatureStore(self.root).writer())
+                final=self.root/self.files[0]['destination'];before=witness(final)
+                if crash_after_commit or crash_point:
+                    def crash(point,detail):
+                        if point==(crash_point or 'commit_durable'):raise SimulatedExit()
+                    self.broker.crash_hook=crash
+            finally:release.set();thread.join(10)
+        self.assertFalse(thread.is_alive());self.broker.crash_hook=lambda *args:None
+        return results,errors,before
+
+    def test_equal_race_adopts_exact_final_outside_registry_and_retires_unused_candidate(self):
+        from runtime import worker_pool_broker as module
+        original_hash=module.hash_file
+        def checked(path):
+            with self.registry.guard_path.open('rb') as stream:
+                fcntl.flock(stream,fcntl.LOCK_EX|fcntl.LOCK_NB)
+                fcntl.flock(stream,fcntl.LOCK_UN)
+            return original_hash(path)
+        with patch.object(module,'hash_file',side_effect=checked):results,errors,before=self.race_with_other_file()
+        self.assertEqual(errors,[]);self.assertEqual(len(results),1)
+        intent=next(i for i in self.registry.snapshot()['commit_intents'] if i['task_id']==self.claim['task_id'])
+        item=intent['proposal']['installation']['members'][0]
+        self.assertEqual(item['existing'],before)
+        self.assertNotEqual(item['candidate_witness'][:2],before[:2])
+        self.assertEqual(witness(self.root/self.files[0]['destination']),before)
+        self.assertEqual(self.candidates(),[]);self.assertEqual(self.seals(),[])
+        self.assertTrue(all(i['state']=='committed' for i in self.registry.snapshot()['commit_intents']))
+
+    def test_changed_destination_symlink_or_directory_is_never_adopted(self):
+        for representation in ('symlink','directory'):
+            with self.subTest(representation=representation):
+                final=self.root/self.files[0]['destination'];original_prepare=self.broker._prepare_install
+                def prepare(*args,**options):
+                    value=original_prepare(*args,**options)
+                    final.parent.mkdir(parents=True,exist_ok=True)
+                    if representation=='symlink':final.symlink_to(Path(self.files[0]['source']))
+                    else:final.mkdir()
+                    return value
+                with patch.object(self.broker,'_prepare_install',side_effect=prepare):
+                    with self.assertRaises(PoolConflict):self.publish()
+                self.assertEqual(self.registry.snapshot()['commit_intents'],[])
+                if final.is_symlink():final.unlink()
+                else:final.rmdir()
+        self.assertTrue(self.seals())
+
+    def test_claim_cancellation_during_equal_destination_rehash_still_prevents_acceptance(self):
+        from runtime import worker_pool_broker as module
+        final=self.root.resolve()/self.files[0]['destination'];original_hash=module.hash_file;cancellations=[]
+        def checked(path):
+            value=original_hash(path)
+            if Path(path)==final and not cancellations:
+                self.registry.cancel(self.claim['task_id']);cancellations.append(True)
+            return value
+        with patch.object(module,'hash_file',side_effect=checked):results,errors,before=self.race_with_other_file()
+        self.assertEqual(results,[]);self.assertEqual(len(errors),1);self.assertIsInstance(errors[0],StaleClaim)
+        self.assertEqual(cancellations,[True]);self.assertEqual(witness(final),before)
+        self.assertFalse(any(i['task_id']==self.claim['task_id'] for i in self.registry.snapshot()['commit_intents']))
+        self.assertTrue(self.candidates());self.assertTrue(self.seals())
+
+    def test_destination_changed_during_equal_rehash_is_never_adopted(self):
+        from runtime import worker_pool_broker as module
+        final=self.root.resolve()/self.files[0]['destination'];original_hash=module.hash_file;changed=[]
+        def checked(path):
+            value=original_hash(path)
+            if Path(path)==final and not changed:
+                path.touch();changed.append(True)
+            return value
+        with patch.object(module,'hash_file',side_effect=checked):results,errors,_=self.race_with_other_file()
+        self.assertEqual(results,[]);self.assertEqual(len(errors),1);self.assertIsInstance(errors[0],PoolConflict)
+        self.assertIn('changed while revalidating',str(errors[0]));self.assertEqual(changed,[True])
+        self.assertFalse(any(i['task_id']==self.claim['task_id'] for i in self.registry.snapshot()['commit_intents']))
+        self.assertTrue(self.candidates());self.assertTrue(self.seals())
+
+    def test_different_bytes_race_is_durable_conflict_and_never_overwrites_final(self):
+        results,errors,before=self.race_with_other_file(b'conflict')
+        self.assertEqual(results,[]);self.assertEqual(len(errors),1)
+        self.assertIsInstance(errors[0],PoolConflict);self.assertIn('Conflicting bytes',str(errors[0]))
+        intent=next(i for i in self.registry.snapshot()['commit_intents'] if i['task_id']==self.claim['task_id'])
+        self.assertEqual(intent['state'],'blocked')
+        self.assertEqual(witness(self.root/self.files[0]['destination']),before)
+        self.assertEqual((self.root/self.files[0]['destination']).read_bytes(),b'conflict')
+        self.assertTrue(self.candidates());self.assertTrue(self.seals())
+        with self.assertRaisesRegex(PoolConflict,'reconciliation'):self.publish()
+
+    def test_equal_race_lost_ack_retires_only_unused_candidate_and_preserves_final_witness(self):
+        results,errors,before=self.race_with_other_file(crash_after_commit=True)
+        self.assertEqual(results,[]);self.assertEqual(len(errors),1);self.assertIsInstance(errors[0],SimulatedExit)
+        intent=next(i for i in self.registry.snapshot()['commit_intents'] if i['task_id']==self.claim['task_id'])
+        self.assertEqual(intent['state'],'committed');self.assertTrue(self.candidates())
+        Path(self.files[0]['source']).unlink();calls=list(self.calls)
+        result=self.publish()
+        self.assertEqual(result['acknowledgement'],intent['acknowledgement']);self.assertEqual(self.calls,calls)
+        self.assertEqual(witness(self.root/self.files[0]['destination']),before)
+        self.assertEqual(self.candidates(),[]);self.assertEqual(self.seals(),[])
+
+    def test_equal_race_accepted_recovery_uses_adopted_proof_and_original_unused_candidate(self):
+        results,errors,before=self.race_with_other_file(crash_point='intent_durable')
+        self.assertEqual(results,[]);self.assertEqual(len(errors),1);self.assertIsInstance(errors[0],SimulatedExit)
+        intent=next(i for i in self.registry.snapshot()['commit_intents'] if i['task_id']==self.claim['task_id'])
+        self.assertEqual(intent['state'],'accepted');self.assertEqual(intent['proposal']['installation']['members'][0]['existing'],before)
+        self.assertTrue(self.candidates())
+        with patch('runtime.worker_pool_broker.tempfile.mkstemp',side_effect=AssertionError('Recovery made an unjournalled candidate')):
+            recovered=self.broker.reconcile(validate=original.native_validate,acknowledge=self.args['acknowledge'])
+        self.assertEqual([item['state'] for item in recovered],['committed'])
+        self.assertEqual(witness(self.root/self.files[0]['destination']),before)
+        self.assertEqual(self.candidates(),[]);self.assertEqual(self.seals(),[])
+
+    def test_equal_race_partial_cleanup_recovery_never_changes_existing_final(self):
+        results,errors,before=self.race_with_other_file(crash_after_commit=True)
+        self.assertEqual(len(errors),1)
+        def crash(point,detail):
+            if point=='installation_candidate_retired':raise SimulatedExit()
+        self.broker.crash_hook=crash
+        with self.assertRaises(SimulatedExit):self.publish()
+        self.broker.crash_hook=lambda *args:None
+        def forbidden(*args):raise AssertionError('Committed cleanup repeated native validation')
+        self.assertEqual(self.broker.reconcile(validate=forbidden,acknowledge=forbidden),[])
+        self.assertEqual(witness(self.root/self.files[0]['destination']),before)
+        self.assertEqual(self.candidates(),[]);self.assertEqual(self.seals(),[])
 
     def test_unknown_file_inside_committed_seal_is_preserved(self):
         self.crash('commit_durable');seal=self.seals()[0];unknown=seal/'operator-evidence';unknown.write_bytes(b'preserve')
