@@ -103,13 +103,37 @@ class AuthorityTests(unittest.TestCase):
         task = deepcopy(self.task)
         task['body']['authorities'].append({'request_id': request['request_id'],
             'submission_sha256': original['record_sha256']})
-        with patch.object(self.jobs, '_event_snapshot', wraps=self.jobs._event_snapshot) as snapshots, \
+        with patch.object(self.jobs.event_history, 'snapshot_many', wraps=self.jobs.event_history.snapshot_many) as snapshots, \
+             patch.object(self.jobs, '_event_snapshot', side_effect=AssertionError('Reparsed global native JSON history')), \
              patch.object(self.jobs, '_read_job', wraps=self.jobs._read_job) as heads:
             checked = publication_authorizer(self.native, task, self.desc, authorize=self.authorize)
         self.assertEqual(snapshots.call_count, 1)
         self.assertEqual(heads.call_count, 2)
         self.jobs.cancel(request['request_id'])
         with self.assertRaises(AuthorityChanged): checked(task, self.desc)
+
+    def test_router_fallback_retains_full_native_authoritative_reader(self):
+        with patch.object(self.jobs.event_history, 'snapshot_many', return_value=None), \
+             patch.object(self.jobs, '_event_snapshot', wraps=self.jobs._event_snapshot) as full:
+            checked = self.proof()
+        self.assertEqual(full.call_count, 1)
+        self.assertEqual(checked(self.task, self.desc), ['verified'])
+
+    def test_malformed_unselected_append_is_not_ignored_after_routing_reuse(self):
+        from research.contracts import ResearchError
+        self.proof()
+        directory = self.root/'storage/catalog/attempts/unselected-attempt/events'; directory.mkdir(parents=True)
+        (directory/('RESEVENT_'+'c'*64+'.json')).write_bytes(b'{broken')
+        with self.assertRaisesRegex(ResearchError, 'Unreadable execution event'): self.proof()
+
+    def test_cancellation_after_routing_scan_invalidates_captured_head(self):
+        scan = self.jobs.event_history.snapshot_many
+        def cancelled(ids):
+            result = scan(ids)
+            self.jobs.cancel(self.rid)
+            return result
+        with patch.object(self.jobs.event_history, 'snapshot_many', side_effect=cancelled):
+            with self.assertRaises(AuthorityChanged): self.proof()
 
     def test_default_policy_rechecks_real_p2_admission_only_before_guard(self):
         from runtime.research_jobs import ResearchJobs

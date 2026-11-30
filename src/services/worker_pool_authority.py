@@ -98,8 +98,11 @@ def publication_authorizer(broker, task, descriptor, *, authorize=None):
         mutable.add(str(job_path))
     # The native reader verifies full event chains. Reuse its one verified
     # snapshot for this publication, rather than scanning global history for
-    # every compatible requester. Nothing survives this callback lifetime.
-    snapshot = jobs._event_snapshot()
+    # every compatible requester. Only derived file routing survives; these
+    # selected chains are fully re-read/verified for each publication.
+    snapshot = jobs.event_history.snapshot_many(request_ids)
+    if snapshot is None:
+        snapshot = jobs._event_snapshot()  # unchanged authoritative unsupported-layout/error path
     for rid, projection in heads.items():
         if jobs._read_job(rid, snapshot) != projection:
             raise AuthorityChanged('Request authority changed or projection trails its authoritative native head')

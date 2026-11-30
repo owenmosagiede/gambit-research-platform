@@ -26,8 +26,8 @@ class EventHistory:
         self.max_entries = max_entries
         self.routes = {}
 
-    def _scan(self, rid):
-        routes, events = {}, []
+    def _scan(self, selected):
+        routes, events = {}, {rid: [] for rid in selected}
         if self.directory.resolve() != self.directory:
             return None
         if not self.directory.exists():
@@ -61,19 +61,19 @@ class EventHistory:
                             counter('events.routing_files_parsed')
                         else:
                             owner = previous[1]
-                        if owner == rid:
+                        if owner in selected:
                             if event is None:
                                 event = read_json(Path(entry.path))
-                            events.append((entry.name[:-5], event))
+                            events[owner].append((entry.name[:-5], event))
                         if event is not None and signature != _signature(os.lstat(entry.path)):
                             return None
                         routes[entry.path] = (signature, owner)
         return routes, events
 
-    def snapshot(self, rid):
+    def _snapshot(self, selected):
         with measure('events.routing_scan'):
             try:
-                result = self._scan(rid)
+                result = self._scan(selected)
             except (AttributeError, OSError, TypeError, ValueError):
                 # The authoritative full reader reports unreadable files and
                 # reconciles unsupported layouts. Never keep a partial index.
@@ -83,4 +83,21 @@ class EventHistory:
                 counter('events.routing_fallbacks')
                 return None
             self.routes, events = result
-            return {rid: events}
+            return events
+
+    def snapshot(self, rid):
+        return self._snapshot((rid,))
+
+    def snapshot_many(self, request_ids):
+        """One global routing pass, selected original chains only.
+
+        Every global event still gets its original membership/metadata check;
+        changed or new unselected files must still parse successfully. Native
+        readers independently verify each selected full chain. This is a
+        publication-local routing snapshot, never admission or label caching.
+        """
+        if (not isinstance(request_ids, (list, tuple, set, frozenset))
+                or not 0 < len(request_ids) <= 4096):
+            raise ValueError('One to 4096 canonical requesting identities required')
+        selected = frozenset(request_id(rid) for rid in request_ids)
+        return self._snapshot(selected)
