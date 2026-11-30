@@ -156,3 +156,20 @@ price basis, live/executable readiness or FTMO account eligibility. Direct and i
 carry these limitations just as crosses do. Successful recipe registration alone does not
 make an instrument or Target ready. Coverage, missing/invalid/pending outcomes and actual
 stored labels must be reported independently for every approved combination.
+
+
+## Target-bundle worker-pool implementation, 29 November 2026
+
+The user authorised implementation after completion of the macro batches. Native
+rosters and completion receipts were verified for all 20 annual-state-change and
+229 core/trade requests, preserving their original executor and saved results.
+The new source mode is explicitly opt-in and disabled by default. Research
+programmes remain held during implementation and qualification. Neither twenty
+production workers nor a host purchase/resize is implied by this work.
+
+The coordinator owns the versioned registry and authoritative writes; subprocess
+workers receive exclusive fenced preparation or request-phase claims and private
+staging. Compatible phase-safe Target series support exact request views. Native
+scientific identities, policies and numerical kernels remain unchanged. Recovery,
+read-only real-input comparisons, full local/hosted checks and controlled release
+remain required; see [worker-pool release qualification](worker-pool-release.md).

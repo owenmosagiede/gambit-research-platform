@@ -1,9 +1,10 @@
 # 10 — Runtime, recovery and storage
 
-> 28 November 2026 design amendment: the [planned target-bundle worker
+> 29 November 2026 implementation candidate: the [planned target-bundle worker
 > pool](#planned-target-bundle-worker-pool) below defines concurrent preparation
-> and P1/P2 execution. It is a specification, not installed behaviour. Implementation
-> is deferred until both currently authorised macro programmes have completed.
+> and P1/P2 execution. Both prerequisite macro rosters have verified complete
+> native receipts. The opt-in implementation is being qualified; it is disabled
+> by default and has not changed installed production behaviour.
 > The original foundation draft below is retained; current bounded execution is
 > governed by [23](23_p1_p2_submit_execution.md) and
 > [28](28_shared_input_preparation.md) until the new mode passes its release gates.
@@ -64,7 +65,9 @@ Launch gate: persistent submission and versioned lookup may ship without engines
 
 ## Planned target-bundle worker pool
 
-Status: **reviewable design, 28 November 2026; not implemented or activated**.
+Status: **opt-in implementation candidate, 29 November 2026; disabled by default
+and not activated in production**. Qualification and controlled release are
+defined in [the release guide](../docs/worker-pool-release.md).
 This section owns scheduling, operational ownership and publication for a local
 pool of processes. Spec [28](28_shared_input_preparation.md#planned-worker-pool-amendment)
 owns reusable inputs; [23](23_p1_p2_submit_execution.md#planned-target-bundle-execution)
@@ -78,7 +81,8 @@ or currently safe default. Cross-host claims, network filesystems and object-sto
 publication require a separately qualified protocol; this specification does not
 make local file locks distributed locks.
 
-Implementation must wait for verified native completion of both frozen programmes:
+The implementation prerequisite was verified on 29 November 2026: both frozen
+programme rosters completed under their original executor:
 
 - `macro-annual-state-changes-20261125-v1` (20 authorised requests);
 - `macro-core-trade-20261125-v1` (229 authorised requests).
@@ -93,7 +97,8 @@ inactive controller or the presence of a completion filename is insufficient.
 Do not interrupt, restart, re-enqueue or move their requests to a new executor.
 Their original implementations, UUIDs, evidence and failure histories remain intact.
 Completion is a prerequisite, not a trigger for an automatic rollout or another
-research programme. This specification creates no service, machine or automation.
+research programme. Source implementation and its synthetic tests do not install
+a service, resize a machine or resume research.
 
 ### Work and identity model
 

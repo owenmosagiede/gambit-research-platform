@@ -7,6 +7,18 @@
   let controller = null, timer = null, serial = 0, pageActive = true;
   const visible = () => pageActive && !document.hidden &&
     !["#ledger", "#ledger-page", "#signals", "#signal-page"].includes(window.location.hash);
+  function poolSummary(worker) {
+    const p = worker?.pool;
+    if (!p) return "";
+    const valid = p.schema_version === "worker_pool_status_v1" &&
+      [p.capacity, p.assigned, p.research, p.preparation].every(v => Number.isSafeInteger(v) && v >= 0 && v <= 20) &&
+      p.research + p.preparation === p.assigned && p.assigned <= p.capacity &&
+      ["running", "paused", "draining"].includes(p.mode);
+    if (!valid) return "Worker capacity is unavailable. ";
+    const mode = p.mode === "paused" ? "Paused. " : p.mode === "draining" ? "Finishing assigned work. " : "";
+    const pressure = p.assigned < p.capacity && p.staging?.waiting_for_staging_capacity ? "Waiting for output capacity. " : "";
+    return `${mode}${p.research} research worker${p.research === 1 ? "" : "s"} + ${p.preparation} preparing of ${p.capacity}. ${pressure}`;
+  }
   function schedule() {
     window.clearTimeout(timer);
     if (visible()) timer = window.setTimeout(load, 30000);
@@ -29,7 +41,7 @@
       if (current !== serial || !visible()) return;
       waiting.textContent = String(data.queued); completed.textContent = String(data.completed_last_hour);
       if (inputs) inputs.textContent = data.waiting_for_inputs === undefined ? "—" : String(data.waiting_for_inputs);
-      status.textContent = `Checked ${new Date(stamp).toLocaleString()}. Refreshes every 30 seconds.`;
+      status.textContent = poolSummary(data.worker) + `Checked ${new Date(stamp).toLocaleString()}. Refreshes every 30 seconds.`;
     } catch (_) {
       if (current !== serial || !visible()) return;
       waiting.textContent = "—"; completed.textContent = "—";

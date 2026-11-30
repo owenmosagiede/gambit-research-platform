@@ -17,8 +17,12 @@ import signal
 import sqlite3
 import stat
 import subprocess
+import sys
 import tempfile
 import uuid
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from worker_pool_state import quiescent as worker_pool_quiescent
 
 VOLUME = Path('/srv/gambit')
 STATE = Path('/var/lib/gambit-backup')
@@ -141,6 +145,20 @@ def omitted(path):
             or path.suffix == '.pyc'
             or (path.parts[0] == 'storage' and path.suffix == '.lock')
             or path.name in {'worker_service.json', '.DS_Store'})
+
+
+def additional_research_sources(volume):
+    """Retain both shelf generations and claim-private disk staging."""
+    result = {}
+    for name, label in (('shared-inputs', 'shared_inputs'),
+                        ('shared-inputs-pool-v2', 'worker_pool_inputs'),
+                        ('worker-pool-private', 'worker_pool_staging')):
+        path = Path(volume) / name
+        if path.is_symlink() or (path.exists() and not path.is_dir()):
+            raise RuntimeError('Unsafe shared-input backup source')
+        if path.is_dir():
+            result[label] = path
+    return result
 
 
 def copy_tree(source, destination, *, index=None, label='', reconcile=False, discarded=None):
@@ -423,6 +441,7 @@ def quiescent(root, services):
                     os.fchmod(stream.fileno(), 0o600)
                 try: fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
                 except BlockingIOError as error: raise RuntimeError('Writer still owns ' + name) from error
+            stack.enter_context(worker_pool_quiescent(root))
             yield
     finally:
         errors = []
@@ -507,9 +526,7 @@ def run_backup():
             if STAGE.is_symlink(): raise RuntimeError('Unsafe staging directory')
             if STAGE.exists(): shutil.rmtree(STAGE)  # Disposable copy only; never the authority.
             sources = {'research_platform': root, 'auth': VOLUME / 'auth', 'configuration': CONFIGURATION}
-            shared = VOLUME / 'shared-inputs'
-            if shared.is_symlink(): raise RuntimeError('Unsafe shared-input backup source')
-            if shared.is_dir(): sources['shared_inputs'] = shared
+            sources.update(additional_research_sources(VOLUME))
             size = sum(p.stat().st_size for source in sources.values() for p in tree(source, omit=True)
                        if p.is_file() and not p.is_symlink())
             if shutil.disk_usage(STATE).free < size * 1.1 + 1024 ** 3:

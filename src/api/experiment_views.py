@@ -172,8 +172,9 @@ class ExperimentView:
                 item['queue_position'] = waiting
             else:
                 item['queue_position'] = None
+        from services.worker_status import execution_mode
         return {'items': items, 'issues': issues, 'worker': deepcopy(self.worker),
-                'execution': 'sequential', 'ordering': 'queued_at_then_request_id'}
+                'execution': execution_mode(self.worker), 'ordering': 'queued_at_then_request_id'}
 
 
 def list_experiments(jobs):

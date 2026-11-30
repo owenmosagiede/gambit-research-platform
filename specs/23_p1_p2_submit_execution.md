@@ -1,7 +1,7 @@
 # 23 — P1/P2 Submit execution
 
-> Planned concurrency amendment: [target-bundle execution](#planned-target-bundle-execution)
-> below describes the future worker pool, with ownership/recovery in
+> Opt-in concurrency amendment: [target-bundle execution](#planned-target-bundle-execution)
+> below describes the worker-pool implementation candidate, with ownership/recovery in
 > [10](10_runtime_recovery_storage.md#planned-target-bundle-worker-pool) and input
 > reuse in [28](28_shared_input_preparation.md#planned-worker-pool-amendment).
 > Existing execution remains authoritative until implementation and release.
@@ -273,8 +273,10 @@ criteria; enabling the approved process is not a successful research outcome.
 
 ## Planned target-bundle execution
 
-Status: **design only; implementation waits for both macro programmes specified
-in [10](10_runtime_recovery_storage.md#scope-and-deferred-implementation-gate)**.
+Status: **implemented opt-in candidate; qualification in progress, default off**.
+Both macro completion prerequisites in [10](10_runtime_recovery_storage.md#scope-and-deferred-implementation-gate)
+have verified complete native receipts. Activation still requires the
+[controlled release gates](../docs/worker-pool-release.md).
 This amendment applies to the versioned adapters explicitly qualified for the new
 pool, initially the existing individual FX TS Spot and paired modelled Total
 Return pathways. It does not implicitly enable a new CS, P3/P4 or P5 executor.

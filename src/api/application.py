@@ -88,7 +88,10 @@ class ApplicationRoutes:
                 self.error(400, 'UNSUPPORTED_QUERY', 'Research counts accept no query.', head); return
             try:
                 from api.research_metrics import observe_counts
-                value = catalogs.get(('research_metrics', str(root)), lambda: observe_counts(root), ttl=30.0)
+                value = dict(catalogs.get(('research_metrics', str(root)), lambda: observe_counts(root), ttl=30.0))
+                # Capacity is current verified metadata, separate from cached counts.
+                from services.worker_status import observe
+                value['worker']=observe(root)
                 self.send_json(200, value, head)
             except Exception:
                 self.error(503, 'RESEARCH_METRICS_UNAVAILABLE', 'Research counts could not be verified. Research continues independently.', head)

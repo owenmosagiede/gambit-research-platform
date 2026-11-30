@@ -97,8 +97,9 @@ merge or successful preparation never starts a research programme.
 
 ## Planned worker-pool amendment
 
-Status: **future execution mode; implementation deferred under Spec 10's macro
-completion gate**. The separate-publisher paragraphs above describe the installed
+Status: **opt-in implementation candidate; default off, not activated**. Spec 10's
+macro completion prerequisite is verified; the [release guide](../docs/worker-pool-release.md)
+defines the remaining qualification and operations gates. The separate-publisher paragraphs above describe the installed
 version. The following amendment permits a pool worker to perform explicitly
 claimed preparation and research tasks in different execution contexts. It does
 not permit an ordinary consumer read to silently run a missing-input verifier.

@@ -137,7 +137,7 @@ class ResearchInputsTests(unittest.TestCase):
               patch('research.inputs.feature_manifest_routes', wraps=inputs.feature_manifest_routes) as routes):
             _, created = jobs.submit(request)
         self.assertTrue(created)
-        self.assertEqual(routes.call_count, 2)
+        self.assertEqual(routes.call_count, 1)
         self.assertEqual(jobs._submission(request['request_id'])['frozen_plan'], expected)
 
     def test_missing_member_blocks_whole_frozen_resolution_with_reason(self):
