@@ -278,8 +278,11 @@ Both macro completion prerequisites in [10](10_runtime_recovery_storage.md#scope
 have verified complete native receipts. Activation still requires the
 [controlled release gates](../docs/worker-pool-release.md).
 This amendment applies to the versioned adapters explicitly qualified for the new
-pool, initially the existing individual FX TS Spot and paired modelled Total
-Return pathways. It does not implicitly enable a new CS, P3/P4 or P5 executor.
+pool: individual FX TS native price recipes and external stored Features
+(`external_stored_feature_to_individual_ts`), with Spot or paired modelled Total
+Return Targets. CS, carry/value application adapters and separately submitted P2
+follow-up requests are explicit blockers in this candidate. The original request's
+own P1-to-P2 continuation is supported. This does not enable a P3/P4 or P5 executor.
 The installed restricted two-worker mode is not authorisation to set its current
 worker-count option to twenty.
 

@@ -12,8 +12,12 @@ scientific records and original implementation remain immutable.
 The existing one/two-worker switch retains its meaning. The new mode uses an
 independent explicit `GAMBIT_WORKER_POOL_ENABLED=1` and
 `GAMBIT_WORKER_POOL_SIZE`; it does not reinterpret the old switch as twenty lanes.
-Start qualification at one worker. The pool supports the individually qualified
-FX TS Spot and paired modelled Total Return adapters. Unsupported modes and
+Start qualification at one worker. The initial pool supports individual FX TS
+native price recipes and external stored Features
+(`external_stored_feature_to_individual_ts`), with Spot or paired modelled Total
+Return Targets. CS, carry/value application adapters and separately submitted P2
+follow-up requests are blocked; the original request's own P1-to-P2 continuation
+is supported. Unsupported modes and
 unreviewed executors remain visible blockers, never an unclaimed legacy fallback.
 
 The coordinator owns the registry and commit path. Workers have one CPU-heavy

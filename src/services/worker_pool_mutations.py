@@ -258,6 +258,14 @@ def _recover_event(broker, task, intent_id, current, proposed, files):
 
 
 def validate(broker, operation, payload, task, *, intent_id=None, recovery=False):
+    from research.record_reads import operation as record_operation
+    with record_operation(broker.root) as reads:
+        proof = _validate(broker, operation, payload, task, intent_id=intent_id, recovery=recovery)
+    proof['record_reads'] = reads.proof
+    return proof
+
+
+def _validate(broker, operation, payload, task, *, intent_id=None, recovery=False):
     _require(operation in ('update', 'horizon', 'sample_access', 'checkpoint'), 'Unknown native mutation')
     _require(isinstance(payload, dict), 'Native mutation needs bounded control metadata')
     allowed = {'request_id', 'expected_checkpoint'} | ({'changes'} if operation == 'update' else
@@ -402,6 +410,7 @@ def apply(broker, operation, payload, task, intent_id, proof):
     _require(proof is not None and proof['operation'] == operation and proof['payload'] == payload
              and proof['task_id'] == task['id'] and proof['attempt_id'] == task['attempt_id']
              and proof['intent_id'] in (None, intent_id), 'Missing/mismatched trusted mutation validation proof')
+    proof['record_reads'].recheck()
     recheck(proof['files'])
     _require(all(_directory_witness(path) == value for path, value in proof['directories'].items()),
              'Native event generation changed before mutation acceptance')
@@ -519,7 +528,8 @@ def recover_native_projections(broker, *, task_ids=None, claim=None, process_ide
         proof = validate(broker, 'update', payload, task, intent_id=intent_id, recovery=True)
         # All accepted available closures are verified outside serial guards.
         state = phase_state(broker.jobs, rid, results=merged,
-                            relationship_context=proof.get('relationship_context') or relationship_context)
+                            relationship_context=proof.get('relationship_context') or relationship_context,
+                            read_proof=proof['record_reads'])
         proof['files'].update(state['file_witnesses'])
         with broker._writer(), broker.registry.guard() as guard:
             db = guard.connection; broker.registry._coordinator(db)

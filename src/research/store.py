@@ -84,15 +84,30 @@ class ResearchStore:
     def put(self,kind,key,body):
         record=record_value(kind,key,body)
         install_bytes(self.path(kind,record['id']),canonical(record)+b'\n');return record
-    def get(self,kind,identity):
-        p=self.path(kind,identity);record=read_json(p)
+    def _get(self,kind,identity):
+        from .record_reads import reading
+        lexical=self.root/'storage/catalog'/FOLDERS[kind]/(identity+'.json')
+        with reading(self.root,lexical):return self._verify_record(kind,identity,self.path(kind,identity))
+    def _verify_record(self,kind,identity,p):
+        record=read_json(p)
         if record.get('schema_version')!='0.8.0' or record.get('record_type')!='research_'+kind or record.get('id')!=identity or identity!=PREFIX[kind]+'_'+digest(record['scientific_key']):raise ResearchError('Research record identity mismatch')
         if record.get('record_sha256')!=digest({k:v for k,v in record.items() if k!='record_sha256'}):raise ResearchError('Research record checksum mismatch')
         if p.read_bytes()!=canonical(record)+b'\n':raise ResearchError('Noncanonical research record')
         return record
+    def get(self,kind,identity):
+        from .record_reads import current
+        scope=current(self.root)
+        if scope is None:return self._verify_record(kind,identity,self.path(kind,identity))
+        self.path(kind,identity)  # Validate every scoped call, including positive hits.
+        return scope.read(('record',kind,identity),lambda:self._get(kind,identity),ref)[0]
     def resolve(self,kind,reference):
-        value=self.get(kind,reference['id'])
-        if ref(value)!=reference:raise ResearchError('Research reference checksum mismatch')
+        from .record_reads import current
+        scope=current(self.root)
+        if scope is None:value=self.get(kind,reference['id']);binding=ref(value)
+        else:
+            identity=reference['id'];self.path(kind,identity)
+            value,binding=scope.read(('record',kind,identity),lambda:self._get(kind,identity),ref)
+        if binding!=reference:raise ResearchError('Research reference checksum mismatch')
         return value
     def find(self,kind,key):
         identity=PREFIX[kind]+'_'+digest(key)
@@ -110,12 +125,22 @@ class ResearchStore:
         return body
     @measure('verification.trial_artifact')
     def verify_artifact(self,reference):
-        identifier(reference['id']);p=inside(self.root,'storage/catalog/trial_artifacts/'+reference['id']+'/manifest.json');a=read_json(p)
+        from .record_reads import current
+        identifier(reference['id']);scope=current(self.root)
+        if scope is None:return self._verify_artifact(reference)
+        value,binding=scope.read(('artifact',reference['id']),lambda:self._verify_artifact(reference),ref)
+        if binding!=reference:raise ResearchError('Artifact manifest mismatch')
+        return value
+    def _verify_artifact(self,reference):
+        from .record_reads import reading
+        lexical=self.root/'storage/catalog/trial_artifacts'/reference['id']/'manifest.json'
+        with reading(self.root,lexical):a=read_json(inside(self.root,lexical))
         if ref(a)!=reference or a['id']!='ARTIFACT_'+digest({k:v for k,v in a.items() if k!='id'}):raise ResearchError('Artifact manifest mismatch')
         for m in a['members']:
             sha=m['blob_sha256']
             if len(sha)!=64 or any(c not in '0123456789abcdef' for c in sha):raise ResearchError('Bad payload hash')
-            data=inside(self.root,f'storage/payloads/sha256/{sha[:2]}/{sha}.json').read_bytes()
+            lexical=self.root/f'storage/payloads/sha256/{sha[:2]}/{sha}.json'
+            with reading(self.root,lexical):data=inside(self.root,lexical).read_bytes()
             if hashlib.sha256(data).hexdigest()!=sha or len(data)!=m['byte_count']:raise ResearchError('Artifact corruption')
         return a
     def results_for_recipe(self,recipe_id):
