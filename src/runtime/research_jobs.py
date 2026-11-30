@@ -37,9 +37,13 @@ def implementation():
     files={}
     # Pin input preparation and source contracts as well as numerical kernels.
     # A code-only adapter change must never reuse a result from different code.
-    for folder in ('research','runtime','data','contracts','services'):
+    for folder in ('research','runtime','data','contracts'):
         for p in sorted((base/folder).rglob('*.py')):
             files[p.relative_to(base).as_posix()]=hashlib.sha256(p.read_bytes()).hexdigest()
+    # Pool phase, preparation and publication adapters are execution authority.
+    # Service health/status and other serving code remain operational only.
+    for p in sorted((base/'services').glob('worker_pool*.py')):
+        files[p.relative_to(base).as_posix()]=hashlib.sha256(p.read_bytes()).hexdigest()
     return {'profile':'research_execution_0.8','files':files,'numeric_environment':{'python':__import__('sys').version},'fingerprint':digest(files)}
 
 class ResearchJobs:

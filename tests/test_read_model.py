@@ -386,6 +386,8 @@ class ReadModelTests(unittest.TestCase):
         # Check the current executor inventory, not one historical release's
         # fingerprint: an approved executor correction must change its identity.
         values={p.relative_to(repo/'src').as_posix():hashlib.sha256(p.read_bytes()).hexdigest() for folder in ('research','runtime','data','contracts') for p in sorted((repo/'src'/folder).rglob('*.py'))}
+        values.update({p.relative_to(repo/'src').as_posix():hashlib.sha256(p.read_bytes()).hexdigest()
+                       for p in sorted((repo/'src/services').glob('worker_pool*.py'))})
         from research.contracts import digest
         actual=research_jobs.implementation()
         self.assertEqual(actual['files'],values)
@@ -396,11 +398,30 @@ class ReadModelTests(unittest.TestCase):
         for folder in ('research','runtime','data','contracts','read_model','api'):
             path=source/folder/'sample.py';path.parent.mkdir(parents=True)
             path.write_text('# original '+folder+'\n')
+        service_files=('worker_status.py','research_worker.py','serving_sample.py')
+        pool_files=('worker_pool.py','worker_pool_native.py','worker_pool_phase.py','worker_pool_mutations.py',
+                    'worker_pool_authority.py','worker_pool_os.py','worker_pool_config.py','worker_pool_budget.py',
+                    'worker_pool_planning.py','worker_pool_features.py','worker_pool_feature_reads.py','worker_pool_process.py')
+        (source/'services').mkdir()
+        for name in (*service_files,*pool_files):
+            (source/'services'/name).write_text('# original '+name+'\n')
         with patch.object(research_jobs,'__file__',str(source/'runtime'/'sample.py')):
             before=research_jobs.implementation()
             for folder in ('read_model','api'):
                 (source/folder/'sample.py').write_text('# serving update\n')
                 self.assertEqual(research_jobs.implementation(),before)
+            for name in service_files:
+                (source/'services'/name).write_text('# operational serving update\n')
+                self.assertEqual(research_jobs.implementation(),before)
+                self.assertNotIn('services/'+name,before['files'])
+            for name in pool_files:
+                with self.subTest(execution_module=name):
+                    previous=research_jobs.implementation()
+                    (source/'services'/name).write_text('# pool execution update\n')
+                    changed=research_jobs.implementation()
+                    self.assertNotEqual(changed['fingerprint'],previous['fingerprint'])
+                    self.assertNotEqual(changed['files']['services/'+name],previous['files']['services/'+name])
+            before=research_jobs.implementation()
             (source/'data'/'sample.py').write_text('# input preparation update\n')
             after=research_jobs.implementation()
             self.assertNotEqual(after['fingerprint'],before['fingerprint'])
