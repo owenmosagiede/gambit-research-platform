@@ -2,6 +2,7 @@
 from contextlib import contextmanager
 import json
 import hashlib
+import os
 import fcntl
 import threading
 from pathlib import Path
@@ -164,6 +165,91 @@ class RetirementTests(unittest.TestCase):
             self.publish()
         self.assertEqual([witness(p) for p in finals],before);self.assertEqual([p.read_bytes() for p in finals],[b'rows',b'{}'])
         self.assertEqual(self.seals(),[]);self.assertEqual(self.candidates(),[])
+
+    def initial_hash_ctime_race(self, *, retire_before_hash=False, replace_with=None):
+        from runtime import worker_pool_broker as module
+        from data.feature_store import FeatureStore
+        final=self.root.resolve()/self.files[0]['destination'];final.parent.mkdir(parents=True);final.write_bytes(b'original')
+        alias=self.fixture.worker/'winning-install-link';os.link(final,alias)
+        first=witness(final);original_hash=module.hash_file;calls=[];held=[]
+        @contextmanager
+        def guard():
+            with FeatureStore(self.root).writer():
+                held.append(True)
+                try:yield
+                finally:held.pop()
+        def checked(path):
+            if Path(path)!=final:return original_hash(path)
+            calls.append(bool(held))
+            if len(calls)==1 and retire_before_hash:alias.unlink()
+            content=original_hash(path)
+            if len(calls)==1 and not retire_before_hash:
+                if replace_with is None:alias.unlink()
+                else:final.write_bytes(replace_with)
+            return content
+        with patch.object(module,'hash_file',side_effect=checked):
+            try:result=self.publish(publication_guard=guard)
+            except PoolConflict as exc:result=exc
+        self.assertEqual(calls,[False,True]);self.assertNotEqual(witness(final)[4],first[4])
+        return result,final
+
+    def test_initial_hash_then_winner_hardlink_retirement_is_revalidated_under_native_guard(self):
+        result,final=self.initial_hash_ctime_race()
+        self.assertNotIsInstance(result,Exception);self.assertEqual(self.intent()['state'],'committed')
+        item=self.intent()['proposal']['installation']['members'][0]
+        self.assertEqual(item['existing'],witness(final));self.assertNotIn('needs_revalidation',item)
+        self.assertEqual(final.read_bytes(),b'original');self.assertEqual(final.stat().st_nlink,1);self.assertEqual(self.seals(),[])
+
+    def test_winner_hardlink_retirement_before_hash_also_requires_stable_guarded_rehash(self):
+        result,final=self.initial_hash_ctime_race(retire_before_hash=True)
+        self.assertNotIsInstance(result,Exception);self.assertEqual(self.intent()['state'],'committed')
+        self.assertEqual(final.read_bytes(),b'original');self.assertEqual(self.seals(),[])
+
+    def test_initial_unstable_content_becomes_durable_conflict_when_guarded_hash_differs(self):
+        result,final=self.initial_hash_ctime_race(replace_with=b'conflict')
+        self.assertIsInstance(result,PoolConflict);self.assertIn('Conflicting bytes',str(result))
+        self.assertEqual(self.intent()['state'],'blocked');self.assertEqual(final.read_bytes(),b'conflict')
+        self.assertEqual(self.calls,[]);self.assertTrue(self.seals())
+
+    def test_stable_conflict_is_not_cleared_when_another_member_has_only_ctime_race(self):
+        from runtime import worker_pool_broker as module
+        from data.feature_store import FeatureStore
+        first=self.root.resolve()/self.files[0]['destination'];first.parent.mkdir(parents=True);first.write_bytes(b'conflict')
+        self.files.append(self.fixture.file('second',b'second','storage/catalog/records/second.json'))
+        second=self.root.resolve()/self.files[1]['destination'];second.write_bytes(b'second')
+        alias=self.fixture.worker/'winning-link';os.link(second,alias);changed=[];original_hash=module.hash_file
+        def checked(path):
+            content=original_hash(path)
+            if Path(path)==second and not changed:alias.unlink();changed.append(True)
+            return content
+        with patch.object(module,'hash_file',side_effect=checked):
+            with self.assertRaisesRegex(PoolConflict,'Conflicting bytes'):
+                self.publish(publication_guard=lambda:FeatureStore(self.root).writer())
+        self.assertEqual(self.intent()['state'],'blocked');self.assertTrue(changed)
+        self.assertEqual(first.read_bytes(),b'conflict');self.assertEqual(second.read_bytes(),b'second');self.assertEqual(self.calls,[])
+
+    def test_stable_mismatch_is_not_cleared_by_later_equal_replacement(self):
+        from data.feature_store import FeatureStore
+        final=self.root.resolve()/self.files[0]['destination'];final.parent.mkdir(parents=True);final.write_bytes(b'conflict')
+        @contextmanager
+        def guard():
+            with FeatureStore(self.root).writer():
+                final.unlink();final.write_bytes(b'original');yield
+        with self.assertRaisesRegex(PoolConflict,'Conflicting bytes'):self.publish(publication_guard=guard)
+        self.assertEqual(self.intent()['state'],'blocked');self.assertEqual(final.read_bytes(),b'original');self.assertEqual(self.calls,[])
+
+    def test_recovery_never_adopts_other_inode_after_original_accepted_before_install(self):
+        self.crash('intent_durable');accepted=self.intent();original_proposal=accepted['proposal']
+        task=self.registry.add_task(kind='research',request_id='other',phase='P1',attempt_id='other')
+        claim=self.registry.claim('b','b-session',task);self.broker.worker_staging['b']=self.fixture.worker
+        self.broker.publish(claim,self.files,metadata={'artifact':'other'},validate=original.native_validate,acknowledge=self.args['acknowledge'])
+        final=self.root/self.files[0]['destination'];before=witness(final);calls=list(self.calls)
+        recovered=self.broker.reconcile(validate=original.native_validate,acknowledge=self.args['acknowledge'])
+        self.assertEqual([row['state'] for row in recovered],['blocked']);self.assertIn('original final proof or candidate inode',recovered[0]['error'])
+        self.assertEqual(witness(final),before);self.assertEqual(final.read_bytes(),b'original');self.assertEqual(self.calls,calls)
+        intent=next(item for item in self.registry.snapshot()['commit_intents'] if item['id']==accepted['id'])
+        self.assertEqual(intent['state'],'blocked');self.assertEqual(intent['proposal'],original_proposal)
+        self.assertTrue(self.candidates());self.assertTrue(self.seals())
 
     def race_with_other_file(self, data=b'original', *, crash_after_commit=False, crash_point=None):
         """Freeze our absent-destination proof, then finish another publisher."""

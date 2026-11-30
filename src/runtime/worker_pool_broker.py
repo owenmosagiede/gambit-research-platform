@@ -258,7 +258,14 @@ class Broker:
             item = {'destination': str(destination), 'existing': None, 'candidate': None}
             if destination.exists():
                 before = witness(destination)
-                if hash_file(destination) != (member['sha256'], member['bytes']) or witness(destination) != before:
+                content = hash_file(destination)
+                if witness(destination) != before:
+                    # A concurrent publisher may retire its temporary hardlink,
+                    # changing only the final inode ctime while we hash it. An
+                    # unstable proof is not evidence of different bytes. Require
+                    # a fresh stable hash under the native publication guard.
+                    item['needs_revalidation'] = True
+                elif content != (member['sha256'], member['bytes']):
                     prepared['conflict'] = 'Conflicting bytes under immutable scientific identity'
                 item['existing'] = before
             elif 'tree' not in proposal and recovery:
@@ -287,7 +294,7 @@ class Broker:
             _fsync_directory(self.staging/proposal['id'])
         return prepared
 
-    def _refresh_installation(self, proposal, prepared):
+    def _refresh_installation(self, proposal, prepared, *, recovery=False):
         """Adopt an equal immutable file installed during parallel validation.
 
         Caller holds the native publication guard, before the registry fence.
@@ -295,10 +302,16 @@ class Broker:
         Atomic shared-input trees retain their single-claim publication rules.
         """
         if 'tree' in proposal:return
-        for member,item in zip(proposal['files'],prepared['members']):
+        for index,(member,item) in enumerate(zip(proposal['files'],prepared['members'])):
             path=_contained(self.destinations[member['area']],member['destination'])
             before=witness(path) if path.exists() else None
-            if before==item['existing']:continue
+            if recovery and before is not None:
+                saved=proposal['installation']['members'][index]
+                if (saved['existing'] is not None and before!=saved['existing']
+                        or saved['existing'] is None and saved.get('candidate') is not None
+                        and before[:2]!=saved['candidate_witness'][:2]):
+                    raise PoolConflict('Accepted installation no longer matches its original final proof or candidate inode; review required')
+            if before==item['existing'] and not item.get('needs_revalidation'):continue
             if before is None:
                 raise PoolConflict('An existing immutable publication disappeared during validation')
             content=hash_file(path)
@@ -309,6 +322,7 @@ class Broker:
             # Keep the exact unused private candidate and its original witness
             # in the durable journal. Only committed retirement may remove it.
             item['existing']=before
+            item.pop('needs_revalidation',None)
 
     def _candidate_path(self,proposal,member,item):
         """Only the exact journalled candidate inside its owning private seal."""
@@ -400,7 +414,7 @@ class Broker:
     def _installation_unchanged(self, prepared):
         for item in prepared['members']:
             path = Path(item['destination'])
-            if (witness(path) if path.exists() else None) != item['existing']:
+            if item.get('needs_revalidation') or (witness(path) if path.exists() else None) != item['existing']:
                 raise PoolConflict('Destination changed during publication validation; retry required')
             if item['candidate'] and witness(item['candidate']) != item['candidate_witness']:
                 raise PoolConflict('Broker installation candidate changed')
@@ -589,6 +603,8 @@ class Broker:
                 elif validate_mutation is not None:
                     mutation_proof = validate_mutation(intent['operation'], proposal['payload'], task, intent['id'])
                 with publication_guard() if publication_guard else nullcontext():
+                    if intent['operation'] == 'publish_files':
+                        self._refresh_installation(proposal,prepared,recovery=True)
                     with self.registry.guard() as guard:
                         self.registry._coordinator(guard.connection)
                         current = _decode(guard.connection.execute('SELECT * FROM commit_intents WHERE id=?', (intent['id'],)).fetchone())
