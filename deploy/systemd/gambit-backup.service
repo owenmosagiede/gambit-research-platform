@@ -16,6 +16,7 @@ ExecStart=/opt/gambit/venv/bin/python /srv/gambit/research_platform/deploy/backu
 ExecStopPost=/opt/gambit/venv/bin/python /srv/gambit/research_platform/deploy/backup_cloud.py recover-services
 TimeoutStartSec=infinity
 TimeoutStopSec=infinity
+RuntimeMaxSec=infinity
 UMask=0077
 Nice=10
 IOSchedulingClass=best-effort

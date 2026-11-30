@@ -237,14 +237,25 @@ class CloudBackupTests(unittest.TestCase):
         self.assertTrue(all(state == 'active' for state in services.states.values()))
         self.assertFalse((self.output / 'backup-manifest.json').exists())
 
-    def test_stopped_copy_timeout_restores_services_without_sealing(self):
-        services = FakeServices(); original_copy = backup.copy_tree; deadline = backup.copy_deadline
+    def test_slow_reconciliation_has_no_elapsed_deadline(self):
+        services = FakeServices(); original_copy = backup.copy_tree
         def slow_copy(*args, **kwargs):
-            if kwargs.get('reconcile'): time.sleep(.1)
+            if kwargs.get('reconcile'): time.sleep(.03)
             return original_copy(*args, **kwargs)
-        with patch.object(backup, 'copy_deadline', side_effect=lambda: deadline(.02)), \
+        with patch('signal.setitimer', side_effect=AssertionError('Backup must not arm a deadline')), \
              patch.object(backup, 'copy_tree', side_effect=slow_copy):
-            with self.assertRaises(TimeoutError): backup.stage(self.sources, self.output, services)
+            summary = backup.stage(self.sources, self.output, services)
+        self.assertEqual(backup.verify(self.output)['files_verified'], summary['file_count'])
+        self.assertTrue(all(state == 'active' for state in services.states.values()))
+
+    def test_reconciliation_failure_still_restores_services_without_sealing(self):
+        services = FakeServices(); original_copy = backup.copy_tree
+        def failed_copy(*args, **kwargs):
+            if kwargs.get('reconcile'): raise OSError('fixture copy failure')
+            return original_copy(*args, **kwargs)
+        with patch.object(backup, 'copy_tree', side_effect=failed_copy):
+            with self.assertRaisesRegex(OSError, 'fixture copy failure'):
+                backup.stage(self.sources, self.output, services)
         self.assertTrue(all(state == 'active' for state in services.states.values()))
         self.assertFalse((self.output / 'backup-manifest.json').exists())
 

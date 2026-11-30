@@ -13,7 +13,6 @@ import json
 import os
 from pathlib import Path
 import shutil
-import signal
 import sqlite3
 import stat
 import subprocess
@@ -27,7 +26,6 @@ CONFIGURATION = Path('/etc/gambit')
 UNITS = ('gambit-worker.service', 'gambit-web.service')
 PREPARER_UNIT = 'gambit-input-preparer.service'
 LOCKS = ('research-worker-service', 'research-executor', 'research-writer')
-MAX_QUIESCENT_SECONDS = 30 * 60
 
 
 class SourceChanged(RuntimeError):
@@ -60,19 +58,6 @@ def signature(path, value=None):
     value = path.lstat() if value is None else value
     return json.dumps([value.st_dev, value.st_ino, value.st_size, value.st_mtime_ns,
                        value.st_ctime_ns, value.st_mode], separators=(',', ':'))
-
-
-@contextmanager
-def copy_deadline(seconds=MAX_QUIESCENT_SECONDS):
-    """Bound only the stopped-services copy; never interrupt worker draining."""
-    def expired(signum, frame):
-        raise TimeoutError('Quiescent backup reconciliation exceeded its time limit')
-    old_handler = signal.signal(signal.SIGALRM, expired)
-    old_timer = signal.setitimer(signal.ITIMER_REAL, seconds)
-    try: yield
-    finally:
-        signal.setitimer(signal.ITIMER_REAL, *old_timer)
-        signal.signal(signal.SIGALRM, old_handler)
 
 
 def now():
@@ -463,12 +448,11 @@ def stage(sources, destination, services, progress=None):
                 copy_tree(source, destination / label, index=index, label=label)
             index.commit()
             with quiescent(root, services):
-                with copy_deadline():
-                    report('quiescent_reconciliation')
-                    for label, source in sources.items():
-                        copy_tree(source, destination / label, index=index, label=label, reconcile=True,
-                                  discarded=Path(folder) / 'discarded')
-                    index.commit()
+                report('quiescent_reconciliation')
+                for label, source in sources.items():
+                    copy_tree(source, destination / label, index=index, label=label, reconcile=True,
+                              discarded=Path(folder) / 'discarded')
+                index.commit()
             # All remaining reads are against the completed private copy. Source
             # writers and the website can run throughout SQLite/hash verification.
             report('pruning_staged_copy_services_online')

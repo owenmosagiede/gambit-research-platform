@@ -25,7 +25,7 @@ with matching OS prerequisites. Check the full Python build string and source
 release before allowing frozen work to execute. Operations/UI release archives
 are present in that same encrypted snapshot. See outputs/cloud_cutover_verification.txt.
 
-CONSISTENCY AND BOUNDED DOWNTIME
+CONSISTENCY AND COMPLETION
 Daily backup first precopies the store, authentication database and Gambit
 configuration while services remain online. A temporary on-disk SQLite index
 records each successfully verified source file's device, inode, size, mtime,
@@ -42,11 +42,13 @@ final copy fails the backup. Source files are never deleted or overwritten.
 Authentication files, SQLite databases and WAL/SHM sidecars are always recopied
 under quiescence: memory-mapped bookkeeping can change without a new timestamp.
 
-Only this stopped-services reconciliation has a 30-minute alarm. On expiry the
-backup fails and restores the original service set. Worker draining remains
-unbounded so no research job is force-killed to meet a backup deadline. Queued
-submissions and historical results are preserved. Stale worker ownership and
-lock files are excluded. No research method or frozen job identity is changed.
+Backup work has no elapsed-time deadline, including stopped-services
+reconciliation, worker draining, verification and upload. The service has
+unlimited start, stop and runtime settings. Long work continues until completion
+or an actual error; phase timestamps remain visible for monitoring. Actual
+failures still restore the original service set and remain recorded as failures.
+Queued submissions and historical results are preserved. Stale worker ownership
+and lock files are excluded. No research method or frozen job identity is changed.
 
 All copied bytes are checked against their source. Services restart immediately
 after the consistent copy is finalized. SQLite integrity and manifest hashing
