@@ -42,15 +42,7 @@ class RelationshipContext:
         return self._values
 
 
-def phase_state(jobs, rid, *, results=None, relationship_context=None, read_proof=None):
-    from research.record_reads import operation
-    with operation(jobs.root) as reads:
-        value = _phase_state(jobs, rid, results=results, relationship_context=relationship_context)
-    if read_proof is not None: read_proof.merge(reads.proof)
-    return value
-
-
-def _phase_state(jobs, rid, *, results=None, relationship_context=None):
+def phase_state(jobs, rid, *, results=None, relationship_context=None):
     """Verify original phase closures; no sample loading, reconstruction or kernel."""
     from research.direction import discovery_binding
     original = jobs._submission(rid); plan = original['frozen_plan']

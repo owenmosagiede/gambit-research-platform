@@ -17,7 +17,7 @@ SUITES = [
     'test_input_preparation', 'test_shared_input_runtime', 'test_shared_input_operations',
     'test_shared_followup_inputs', 'test_worker_pool_operations',
     'test_worker_pool_registry', 'test_worker_pool_registry_views', 'test_worker_pool_broker', 'test_worker_pool_retirement', 'test_shared_series', 'test_shared_series_broker',
-    'test_worker_pool_benchmark', 'test_worker_pool_runtime', 'test_worker_pool_os', 'test_worker_pool_mutations', 'test_worker_pool_authority', 'test_event_history_batch', 'test_worker_pool_relationships', 'test_worker_pool_record_reads', 'test_worker_pool_phases', 'test_worker_pool_native', 'test_worker_pool_feature_reads', 'test_worker_pool_status', 'test_worker_pool_science',
+    'test_worker_pool_benchmark', 'test_worker_pool_runtime', 'test_worker_pool_os', 'test_worker_pool_mutations', 'test_worker_pool_authority', 'test_event_history_batch', 'test_worker_pool_relationships', 'test_worker_pool_phases', 'test_worker_pool_native', 'test_worker_pool_feature_reads', 'test_worker_pool_status', 'test_worker_pool_science',
     'test_backup_state',
     'test_shared_input_equivalence', 'test_shared_adapter_equivalence', 'test_shared_input_review',
     'test_fx_carry',

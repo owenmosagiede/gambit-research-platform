@@ -226,9 +226,6 @@ class NativeBroker:
     def _recheck_publication_heads(self, proof=None):
         from services.worker_pool_phase import recheck
         from services.worker_pool_mutations import _directory_witness
-        if proof is None:
-            reads = getattr(self._local, 'publication_reads', None)
-            if reads is not None: reads.recheck()
         proof = getattr(self._local, 'publication_heads', {}) if proof is None else proof
         recheck(proof.get('files', {}))
         if any(_directory_witness(path) != expected for path, expected in proof.get('directories', {}).items()):
@@ -559,14 +556,6 @@ class NativeBroker:
         return apply(self, operation, payload, task, intent_id, proof)
 
     def _validate_files(self, proposal, task):
-        from research.record_reads import operation
-        self._local.__dict__.pop('publication_reads', None)
-        with operation(self.root) as reads:
-            value = self._validate_research_files(proposal, task)
-        self._local.publication_reads = reads.proof
-        return value
-
-    def _validate_research_files(self, proposal, task):
         metadata = proposal['metadata']; kind = metadata.get('native_kind')
         if task['kind'] != 'research' or kind not in ('research_record', 'research_payload', 'research_artifact'):
             raise PoolConflict('Unqualified native publication role')
@@ -598,10 +587,7 @@ class NativeBroker:
                     if (set(member) != {'role', 'blob_sha256', 'format', 'byte_count'} or member['format'] != 'json'
                             or len(sha) != 64 or any(c not in '0123456789abcdef' for c in sha)):
                         raise PoolConflict('Native artifact payload address differs')
-                    from research.record_reads import reading
-                    relative = f'storage/payloads/sha256/{sha[:2]}/{sha}.json'
-                    with reading(self.root, self.root/relative):
-                        blob = inside(self.root, relative).read_bytes()
+                    blob = inside(self.root, f'storage/payloads/sha256/{sha[:2]}/{sha}.json').read_bytes()
                     if hashlib.sha256(blob).hexdigest() != sha or len(blob) != member['byte_count']:
                         raise PoolConflict('Native artifact payload is incomplete')
                 if roles != sorted(set(roles)):
@@ -637,7 +623,6 @@ class NativeBroker:
         if operation == 'renew': return self.registry.renew(claim)
         expected = payload.get('expected_checkpoint')
         if operation == 'publish_files':
-            self._local.__dict__.pop('publication_reads', None)
             metadata = payload.get('metadata', {})
             if 'shared_descriptor' in metadata:
                 from data.shared_inputs import store
@@ -661,7 +646,6 @@ class NativeBroker:
                     self._local.__dict__.pop('feature_pack', None)
                     self._local.__dict__.pop('pack_generation', None)
                     self._local.__dict__.pop('publication_heads', None)
-                    self._local.__dict__.pop('publication_reads', None)
             def acknowledge(proposal, current, installed):
                 job = self._uncancelled(current)
                 return {'checkpoint': next_checkpoint(current, job), 'native': proposal['validated']}
@@ -671,7 +655,6 @@ class NativeBroker:
                     publication_guard=self._writer, fenced_validate=lambda proposal, current: self._uncancelled(current))
             finally:
                 self._local.__dict__.pop('publication_heads', None)
-                self._local.__dict__.pop('publication_reads', None)
         if operation in ('update', 'horizon', 'sample_access', 'checkpoint'):
             from runtime.worker_pool_broker import mutation_id
             intent_id = mutation_id(claim, operation, payload, expected)
@@ -696,7 +679,6 @@ class NativeBroker:
             kind = metadata.get('native_kind')
             self._local.recovery_kind = kind
             self._local.__dict__.pop('publication_heads', None)
-            self._local.__dict__.pop('publication_reads', None)
             if 'shared_descriptor' in metadata:
                 from data.shared_inputs import store
                 callbacks = store.proposal_callbacks(self.root, self.broker, proposal,
@@ -731,7 +713,6 @@ class NativeBroker:
         def mutation(operation, payload, task, intent_id):
             self._local.recovery_kind = None
             self._local.__dict__.pop('recovery_shared', None)
-            self._local.__dict__.pop('publication_reads', None)
             return self._validate_mutation(operation, payload, task, intent_id, recovery=True)
         try:
             results = self.broker.reconcile(validate=validate, acknowledge=acknowledge,
@@ -743,7 +724,7 @@ class NativeBroker:
                     for value in recover_native_projections(self))
             return results
         finally:
-            for key in ('feature_rows', 'feature_pack', 'pack_generation', 'recovery_kind', 'recovery_shared', 'publication_heads', 'publication_reads'):
+            for key in ('feature_rows', 'feature_pack', 'pack_generation', 'recovery_kind', 'recovery_shared', 'publication_heads'):
                 self._local.__dict__.pop(key, None)
 
     def recover_task(self, claim):
