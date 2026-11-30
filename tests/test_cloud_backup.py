@@ -6,6 +6,8 @@ import io
 import os
 from pathlib import Path
 import sqlite3
+import signal
+import sys
 import subprocess
 import tempfile
 import time
@@ -236,6 +238,41 @@ class CloudBackupTests(unittest.TestCase):
             backup.stage(self.sources, self.output, services)
         self.assertTrue(all(state == 'active' for state in services.states.values()))
         self.assertFalse((self.output / 'backup-manifest.json').exists())
+
+    def test_cli_dispatch_keeps_interrupt_handlers_without_arming_a_deadline(self):
+        handlers = {sig: signal.getsignal(sig) for sig in (signal.SIGTERM, signal.SIGINT)}
+        previous_umask = os.umask(0o077); os.umask(previous_umask)
+        try:
+            for action, callback in [('run', 'run_backup'), ('recover-services', 'recover_services'),
+                                     ('restore-check', 'restore_check')]:
+                with self.subTest(action=action):
+                    argv = ['backup_cloud.py', action]
+                    if action == 'restore-check': argv += ['--snapshot', 'a' * 64]
+                    with patch.object(sys, 'argv', argv), patch.object(backup.os, 'geteuid', return_value=0), \
+                         patch.object(backup, callback) as called, \
+                         patch('signal.setitimer', side_effect=AssertionError('Backup must not arm a deadline')):
+                        backup.main()
+                        called.assert_called_once_with(*(['a' * 64] if action == 'restore-check' else []))
+                        with self.assertRaises(InterruptedError): signal.getsignal(signal.SIGTERM)(signal.SIGTERM, None)
+        finally:
+            os.umask(previous_umask)
+            for sig, handler in handlers.items(): signal.signal(sig, handler)
+
+    def test_real_cli_recovery_entrypoint_handles_an_absent_private_journal(self):
+        script = Path(backup.__file__).resolve()
+        # The child executes the exact script's __main__, while the one journal
+        # lookup is redirected to a missing fixture so no production service can
+        # be touched. --help alone exits before the broken startup path.
+        wrapper = """import pathlib,runpy,sys,unittest.mock
+original=pathlib.Path.exists
+journal=pathlib.Path('/var/lib/gambit-backup/services-to-restart.json')
+script=sys.argv[1]
+sys.argv=[script,'recover-services']
+with unittest.mock.patch('os.geteuid',return_value=0), unittest.mock.patch.object(pathlib.Path,'exists',lambda p: False if p==journal else original(p)):
+    runpy.run_path(script,run_name='__main__')
+"""
+        result = subprocess.run([sys.executable, '-B', '-c', wrapper, str(script)], capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
 
     def test_slow_reconciliation_has_no_elapsed_deadline(self):
         services = FakeServices(); original_copy = backup.copy_tree
