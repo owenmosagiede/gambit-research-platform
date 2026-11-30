@@ -1,5 +1,16 @@
 # Specification index — foundation and bounded implementations
 
+> Implemented opt-in worker-pool candidate, disabled by default: [10 Runtime, recovery and
+> storage](10_runtime_recovery_storage.md#planned-target-bundle-worker-pool)
+> owns atomic claims, fencing, concurrent execution, publication and crash recovery.
+> [28](28_shared_input_preparation.md#planned-worker-pool-amendment) defines workers
+> preparing reusable phase-safe Target series and exact per-job views;
+> [23](23_p1_p2_submit_execution.md#planned-target-bundle-execution) defines intake
+> and P1/P2 scheduling. Both prerequisite macro programmes have verified complete
+> native receipts (20 annual-change and 229 core/trade requests). Qualification and
+> the [controlled release gates](../docs/worker-pool-release.md) still precede activation;
+> installed services, accepted requests and research authorisations remain unchanged.
+
 [28 Shared input preparation](28_shared_input_preparation.md) specifies external
 funding and phase-safe return-Target verification, immutable shared publications,
 per-job P2 admission, and research waiting/resume semantics.

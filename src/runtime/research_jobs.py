@@ -19,6 +19,11 @@ RUNNABLE=ACTIVE-{'waiting_for_inputs'}
 TERMINAL={'blocked','failed','cancelled','succeeded'}
 SHARED_IDLE_RECHECK_SECONDS=30
 class Cancelled(Exception):pass
+class PhaseDependencies(Exception):
+    """A pool phase yields before source/kernel work; the coordinator owns waiting."""
+    def __init__(self, requirements):
+        self.requirements=list(requirements)
+        super().__init__('Request phase requires separately claimed preparation tasks')
 class WaitingForInputs(Exception):
     """A durable external preparation request, never a scientific outcome."""
     def __init__(self, receipt):
@@ -35,6 +40,10 @@ def implementation():
     for folder in ('research','runtime','data','contracts'):
         for p in sorted((base/folder).rglob('*.py')):
             files[p.relative_to(base).as_posix()]=hashlib.sha256(p.read_bytes()).hexdigest()
+    # Pool phase, preparation and publication adapters are execution authority.
+    # Service health/status and other serving code remain operational only.
+    for p in sorted((base/'services').glob('worker_pool*.py')):
+        files[p.relative_to(base).as_posix()]=hashlib.sha256(p.read_bytes()).hexdigest()
     return {'profile':'research_execution_0.8','files':files,'numeric_environment':{'python':__import__('sys').version},'fingerprint':digest(files)}
 
 class ResearchJobs:
@@ -48,6 +57,7 @@ class ResearchJobs:
         self._shared_waiting_initialized=False
         self._shared_idle_snapshot=None;self._shared_idle_checked=0
         self._execution_snapshot=threading.local()
+        self._intake_routing=None
         if start_worker:self.start()
     RESTART_DELAYS=(1,2,4)
 
@@ -293,8 +303,10 @@ class ResearchJobs:
         for item in items:
             if item['job']['status']=='queued':waiting+=1;item['queue_position']=waiting
             else:item['queue_position']=None
-        return {'items':items,'issues':issues,'worker':self.health(),
-                'execution':'sequential','ordering':'queued_at_then_request_id'}
+        from services.worker_status import execution_mode
+        worker=self.health()
+        return {'items':items,'issues':issues,'worker':worker,
+                'execution':execution_mode(worker),'ordering':'queued_at_then_request_id'}
 
     def public(self,job):
         value={k:deepcopy(v) for k,v in job.items() if k not in ('event_sha256','cancel_requested')}
@@ -389,6 +401,25 @@ class ResearchJobs:
 
     def submit(self,value,*,momentum_parent=None,p2_followup=None):
         from data.fx_currency_migration import check_intake
+        from runtime.experiment_identity import IdentityIndex
+        check_intake(self.root)
+        request=normalize_submission(value)
+        rid=request.pop('request_id')
+        if (self.adapter is not None or momentum_parent is not None
+                or self._submission_path(rid).exists() or IdentityIndex(self).journal_path(rid).exists()):
+            return self._accept_submission(value,momentum_parent=momentum_parent,p2_followup=p2_followup)
+        from runtime.intake_routing import IntakeRouting
+        with self.health_lock:
+            if self._intake_routing is None:
+                self._intake_routing=IntakeRouting(self.root)
+            routing=self._intake_routing
+        with routing.prepare(self,request,implementation()) as (packet,read_set,error):
+            return self._accept_submission(value,momentum_parent=momentum_parent,p2_followup=p2_followup,
+                prefrozen=packet,metadata_read_set=read_set,preparation_error=error)
+
+    def _accept_submission(self,value,*,momentum_parent=None,p2_followup=None,
+                           prefrozen=None,metadata_read_set=None,preparation_error=None):
+        from data.fx_currency_migration import check_intake
         check_intake(self.root)
         from runtime.experiment_identity import IdentityIndex, freeze, scientific_key, save, release_reviews
         request=normalize_submission(value);rid=request.pop('request_id');intent=request
@@ -398,16 +429,6 @@ class ResearchJobs:
             raise ResearchError('P2 follow-up requires its original request')
         index=IdentityIndex(self)
         path=self._submission_path(rid)
-        prefetched = None
-        if self.adapter is None and momentum_parent is None and not (path.exists() or index.journal_path(rid).exists()):
-            from research.inputs import feature_manifest_routes
-            try:
-                with measure('intake.feature_manifest_prefetch'):
-                    prefetched = feature_manifest_routes(self.root)
-            except (AttributeError, OSError, TypeError, ValueError):
-                # A concurrent publication or an unreadable manifest takes the
-                # original path, which reports errors in their normal context.
-                pass
         with lock(self.root,'research-writer'), measure('intake.writer_held'):
             check_intake(self.root)
             journal=index.journal(rid)
@@ -424,26 +445,19 @@ class ResearchJobs:
                     raise ResearchConflict('Historical inputs were not frozen; reconciliation required')
                 # Existing UUID retries retain their frozen legacy authority.
                 return self.public(self._ensure_recorded(original)),False
-            manifest_index = None
-            if prefetched is not None:
-                try:
-                    with measure('intake.feature_manifest_recheck'):
-                        routes = feature_manifest_routes(self.root, prefetched)
-                        manifest_index = {}
-                        for candidate, (_, owner) in routes.items():
-                            if isinstance(owner, str):
-                                manifest_index.setdefault(owner, []).append(candidate)
-                except (AttributeError, OSError, TypeError, ValueError):
-                    pass
             try:
-                impl = implementation()
-                if momentum_parent is not None:
+                if preparation_error is not None:
+                    raise preparation_error
+                if prefrozen is not None:
+                    from runtime.intake_routing import recheck
+                    recheck(metadata_read_set)
+                    packet=prefrozen
+                elif momentum_parent is not None:
+                    impl = implementation()
                     from research.direction import continuation_packet
                     packet=continuation_packet(self,rid,intent,impl,momentum_parent,p2_followup)
-                elif manifest_index is None:
-                    packet=freeze(self,intent,impl)
                 else:
-                    packet=freeze(self,intent,impl,feature_manifest_index=manifest_index)
+                    packet=freeze(self,intent,implementation())
             except ResearchBlocked:raise
             except (ValueError,KeyError,TypeError,OSError) as exc:
                 raise ResearchBlocked(getattr(exc,'blockers',[{'code':'INPUT_METADATA_BLOCKED','message':str(exc)}])) from exc
@@ -869,31 +883,39 @@ class ResearchJobs:
             key['target_family']=plan['paired_execution']['family']
             body['paired_execution']=plan['paired_execution']
         self.store.put('exposure',key,body)
-    def _run(self,rid):
+    def _run(self,rid,*,phase=None):
         from data.verified_inputs import execution_inputs
         from data.shared_inputs import configured,consumer
         # Lifetime is one frozen submission attempt, never the web session.
         with profiling(join_existing=True) as performance:
             try:
                 actual=implementation()
-                with execution_inputs(self.root,actual):
-                    if not configured(self.root):return self._execute(rid)
+                with execution_inputs(self.root,actual,**getattr(self,'_verified_input_options',{})):
+                    if not configured(self.root):
+                        return self._execute(rid) if phase is None else self._execute(rid,phase=phase)
                     submission=self._submission(rid);job=self._read_job(rid)
                     self._execution_snapshot.value={'request_id':rid,'results':deepcopy(job.get('results',[]))}
                     with consumer(self.root,actual,submission.get('frozen_plan'),request_id=rid):
-                        return self._execute(rid)
+                        return self._execute(rid) if phase is None else self._execute(rid,phase=phase)
             finally:
                 self._execution_snapshot.__dict__.pop('value',None)
                 # Logging must not change a scientific outcome or recovery path.
                 try:self._diagnostic('RESEARCH_ATTEMPT_PERFORMANCE',request_id=rid,performance=performance.report())
                 except Exception:logging.getLogger(__name__).exception('Could not record attempt performance')
 
-    def _execute(self,rid):
+    def _execution_read_guard(self):
+        """Legacy read/commit exclusion; pool clients replace this with broker snapshots."""
+        return lock(self.root,'research-writer')
+
+    def _execute(self,rid,*,phase=None):
         from data.shared_inputs import configured
         plan=None;input_phase='P1';input_admission=None;followup_read=None
         try:
+            if phase not in (None,'P1','P2'):raise ResearchError('Unknown request execution phase')
+            if phase is not None and not configured(self.root):
+                raise ResearchError('Request-phase tasks require verified shared-input mode')
             # Internal/direct invocation must also preserve terminal requests.
-            with lock(self.root,'research-writer'):
+            with self._execution_read_guard():
                 initial=self._read_job(rid)
             if initial['status'] in TERMINAL:return
             self._check(rid);submission=self._submission(rid);profile=submission['research_spec']
@@ -910,7 +932,7 @@ class ResearchJobs:
             adapter=self.adapter
             if adapter is None:
                 from research import inputs as adapter
-            with lock(self.root,'research-writer'):previous=self._read_job(rid)
+            with self._execution_read_guard():previous=self._read_job(rid)
             if previous.get('plan'):
                 planrecord=self.store.resolve('plan',previous['plan']);plan=planrecord['body']
             else:
@@ -924,12 +946,12 @@ class ResearchJobs:
                 record_execution(self.root,execution_approval,submission,actual,previous['attempt_id'])
             followup=submission.get('p2_followup')
             self._update(rid,mode=plan['mode'],plan=ref(planrecord),status='preparing',
-                stage='P2 preflight' if followup else 'P1 preparation',
+                stage='P2 preflight' if followup or phase=='P2' else 'P1 preparation',
                 message=('Verifying original discovery evidence for validation-only continuation.'
                     if followup else 'Preparing only required discovery Feature coverage.'))
             def progress(*args,**kwargs):self._check(rid)
             horizons=plan.get('horizons',HORIZONS)
-            if not followup:self._require_shared_inputs(rid,plan,'P1',horizons)
+            if not followup and phase!='P2':self._require_shared_inputs(rid,plan,'P1',horizons)
             prepared_periods={}
             def prepare(phase,horizon,admission=None):
                 nonlocal input_phase,input_admission
@@ -943,14 +965,15 @@ class ResearchJobs:
                     options={'progress':progress,'cancelled':lambda:self._cancelled(rid)}
                     if admission is not None:options['admission']=admission
                     if period!=plan['periods'][phase]:options['horizon']=horizon
-                    prepared_periods[key]=adapter.prepare_phase(self.root,plan,phase,**options)
+                    prepare_phase=getattr(self,'_pool_prepare',None)
+                    prepared_periods[key]=(prepare_phase(plan,phase,horizon,admission) if prepare_phase
+                        else adapter.prepare_phase(self.root,plan,phase,**options))
                 return prepared_periods[key]
             if 'paired_returns' in plan:
                 if execution_approval or submission.get('p2_followup'):
                     raise ResearchBlocked([{'code':'PAIRED_COMPATIBILITY_UNSUPPORTED','message':'Paired returns require their original exact implementation; cross-version follow-ups are not supported.'}])
                 from research.paired_returns import execute as execute_paired
-                execute_paired(self,rid,plan,adapter,prepare,profile,impl)
-                return
+                return execute_paired(self,rid,plan,adapter,prepare,profile,impl,phase_limit=phase)
             from research.direction import discovery_binding, verify_followup, verify_no_prior_p2
             direction_policy = plan['intent']['expected_direction']
             if followup:
@@ -970,9 +993,22 @@ class ResearchJobs:
             else:
                 saved = {}
                 committed_followups = {}
-                if execution_approval is None and direction_policy != DISCOVERY_DIRECTION:
+                if phase!='P2' and execution_approval is None and direction_policy != DISCOVERY_DIRECTION:
                     prepare('P1',horizons[0])
             self._check(rid);pending=[];links=[]
+            if phase is not None:
+                checkpoint=getattr(self._execution_snapshot,'value',{})
+                if checkpoint.get('request_id')==rid:links=deepcopy(checkpoint.get('results',[]))
+            def retain(link):
+                if phase is None:
+                    links.append(ref(link));return
+                relationship=link['body']['relationship']
+                related=[self.store.resolve('link',item) for item in links
+                         if self.store.resolve('link',item)['body']['relationship']==relationship]
+                score=lambda value:(len(value['body']['trial_results']),len(value['body'].get('validation_results',[])))
+                if related and max(map(score,related))>score(link):return
+                links[:]=[item for item in links if self.store.resolve('link',item)['body']['relationship']!=relationship]
+                links.append(ref(link))
             for horizon in horizons:
                 self._check(rid)
                 if horizon in saved:
@@ -982,8 +1018,9 @@ class ResearchJobs:
                     self._horizon(rid,horizon,p1_status='admitted',p2_status='pending',
                                   discovery_direction=binding['direction'])
                     continue
-                self._update(rid,status='p1',stage='P1',message=f'P1 {plan["mode"]}: {horizon} scheduled weekdays.')
-                self._horizon(rid,horizon,p1_status='running')
+                if phase!='P2':
+                    self._update(rid,status='p1',stage='P1',message=f'P1 {plan["mode"]}: {horizon} scheduled weekdays.')
+                    self._horizon(rid,horizon,p1_status='running')
                 relation={'recipe':plan['recipe'],'scope':plan['scope'],'mode':plan['mode'],'target_family':'price_return','horizon':horizon,
                     'horizon_unit':'scheduled_weekdays','members':[m['instrument_id'] for m in plan['members']],
                     'targets':[m['targets'][str(horizon)]['definition'] for m in plan['members']],
@@ -995,6 +1032,8 @@ class ResearchJobs:
                     if configured(self.root) and execution_approval is None else None)
                 p1=(saved_result['trial'] if saved_result else
                     committed_trial(self.store,execution_approval,submission,plan,'P1',horizon,relationship))
+                if phase=='P2' and p1 is None:
+                    raise ResearchConflict('P2 task requires every committed P1 branch before execution')
                 if p1 is None:
                     prepared=prepare('P1',horizon)
                     self._record_access(rid,plan,'P1',horizon)
@@ -1006,8 +1045,12 @@ class ResearchJobs:
                 decision=p1['body']['admission']
                 admission=self.store.put('admission',{'trial':ref(p1)}, {'trial':ref(p1),'relationship':ref(relationship),'decision':decision,
                     'evidence':p1['body'].get('evidence',{}),'reason_codes':p1['body'].get('reason_codes',[])})
-                link=self._link(relationship,p1,admission);links.append(ref(link))
-                self._horizon(rid,horizon,p1_status=decision,p2_status='pending' if decision=='admitted' else 'not_admitted')
+                link=self._link(relationship,p1,admission);retain(link)
+                previous_p2='pending'
+                if phase is not None:
+                    previous_p2=next((row.get('p2_status','pending') for row in self._read_job(rid)['horizons']
+                                      if row['horizon']==horizon),'pending')
+                self._horizon(rid,horizon,p1_status=decision,p2_status=previous_p2 if decision=='admitted' else 'not_admitted')
                 effect=p1['body']['metrics'].get('primary_effect')
                 if decision=='admitted':
                     binding = discovery_binding(p1, admission) if direction_policy == DISCOVERY_DIRECTION else None
@@ -1019,15 +1062,20 @@ class ResearchJobs:
                         validation=self.store.put('validation',{'discovery':ref(p1),'precheck':'direction','profile':digest(profile)},
                             {'relationship':ref(relationship),'decision':'FAILED','reason_codes':['DISCOVERY_EFFECT_CONTRADICTS_EXPECTED_DIRECTION'],
                              'discovery_trial':ref(p1),'evaluation_trial':None,'period':period_for(plan,'P2',horizon),'research_spec':ref(profile)})
-                        links[-1]=ref(self._link(relationship,p1,admission,validation=validation));self._horizon(rid,horizon,p2_status='FAILED')
+                        if phase is None:links[-1]=ref(self._link(relationship,p1,admission,validation=validation))
+                        else:retain(self._link(relationship,p1,admission,validation=validation))
+                        self._horizon(rid,horizon,p2_status='FAILED')
                     elif effect is None or direction_policy == DISCOVERY_DIRECTION:
                         validation=self.store.put('validation',{'discovery':ref(p1),'precheck':'missing_effect','profile':digest(profile)},
                             {'relationship':ref(relationship),'decision':'UNRESOLVED','reason_codes':['DISCOVERY_EFFECT_UNAVAILABLE'],
                              'discovery_trial':ref(p1),'evaluation_trial':None,'period':period_for(plan,'P2',horizon),'research_spec':ref(profile)})
-                        links[-1]=ref(self._link(relationship,p1,admission,validation=validation))
+                        if phase is None:links[-1]=ref(self._link(relationship,p1,admission,validation=validation))
+                        else:retain(self._link(relationship,p1,admission,validation=validation))
                         self._horizon(rid,horizon,p2_status='UNRESOLVED')
                     else:pending.append((horizon,relationship,p1,admission,effect,None))
                 self._update(rid,results=links)
+            if phase=='P1' and pending:
+                return {'phase':'P1','pending_p2_horizons':[row[0] for row in pending]}
             if pending:
                 self._check(rid)
                 token={'plan_id':plan['plan_id'],'admitted_horizons':[p[0] for p in pending]}
@@ -1068,6 +1116,8 @@ class ResearchJobs:
                     links=[r for r in links if self.store.resolve('link',r)['body']['relationship']!=ref(relationship)]+[ref(link)]
                     self._horizon(rid,horizon,p2_status=p2['body']['decision']);self._update(rid,results=links)
             self._check(rid);self._update(rid,status='succeeded',stage='complete',message='Research execution completed. Each horizon retains its own scientific outcome.',results=links)
+        except PhaseDependencies:
+            raise
         except Cancelled:
             self._update(rid,status='cancelled',stage='cancelled',message='Execution stopped at a safe checkpoint. Committed results are retained.')
         except WaitingForInputs as exc:
@@ -1077,6 +1127,9 @@ class ResearchJobs:
             if getattr(exc,'cancelled',False) or type(exc).__name__=='InputsCancelled':
                 self._update(rid,status='cancelled',stage='cancelled',message='Execution stopped at a safe checkpoint. Committed results are retained.')
             elif isinstance(exc,MissingInput) and plan is not None:
+                missing=getattr(self,'_pool_missing_input',None)
+                if missing is not None:
+                    missing(exc,plan,input_phase,input_admission)
                 from runtime import input_preparation
                 try:
                     receipt=input_preparation.request_requirement(self.root,exc.requirement,implementation(),plan,

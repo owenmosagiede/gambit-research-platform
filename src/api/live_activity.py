@@ -25,28 +25,14 @@ def observe(root):
               'observed_at': datetime.now(timezone.utc).isoformat(),
               'worker': {'state': 'unknown'}, 'active': None}
     try:
-        heartbeat = _path(root, 'storage/catalog/operations/worker_service.json')
-        h = read_document(heartbeat, 64 * 1024)
-        age = (time.monotonic_ns() - h['monotonic_ns']) / 1e9
-        if h['workspace'] != str(root) or not 0 <= age <= 15:
-            return result
-        if type(h['pid']) is not int or h['pid'] <= 0: return result
-        os.kill(h['pid'], 0)
-        # Open an EXISTING lock read-only: unlike the command-side lock helper,
-        # this cannot create directories or touch a production file.
-        lockpath = _path(root, 'storage/catalog/operations/research-worker-service.lock')
-        with lockpath.open('rb') as handle:
-            try:
-                fcntl.flock(handle, fcntl.LOCK_SH | fcntl.LOCK_NB)
-            except BlockingIOError:
-                pass
-            else:
-                fcntl.flock(handle, fcntl.LOCK_UN)
-                return result
-        state = h['health']['state']
-        if state not in {'running','idle','draining','recovering','starting','failed','stopped'}:
-            return result
-        result['worker'] = {'state': state, 'heartbeat_age_seconds': round(age, 2)}
+        from services.worker_status import snapshot
+        h,age,pool=snapshot(root,reader=read_document)
+        heartbeat=_path(root,'storage/catalog/operations/worker_service.json')
+        result['worker']={'state':h['health']['state'],'heartbeat_age_seconds':age}
+        if type(h['health'].get('healthy')) is bool:result['worker']['healthy']=h['health']['healthy']
+        if pool is not None:
+            result['pool']=pool
+            result['active_tasks']=pool['assignments']
         activity = h.get('activity')
         if not isinstance(activity, dict):
             result['activity_unavailable'] = True  # older service; never infer the job

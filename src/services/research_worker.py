@@ -14,23 +14,8 @@ STALE_SECONDS = 15
 
 
 def external_health(root):
-    unavailable = {'healthy': False, 'state': 'unavailable', 'worker_alive': False,
-                   'supervisor_alive': False, 'execution_process': 'separate'}
-    try:
-        value = read_json(Path(root) / HEARTBEAT)
-        age = (time.monotonic_ns() - value['monotonic_ns']) / 1_000_000_000
-        if value['workspace'] != str(Path(root).resolve()) or not 0 <= age <= STALE_SECONDS:
-            return dict(unavailable, state='stale')
-        os.kill(value['pid'], 0)
-        # A live unrelated/reused PID is insufficient: the service must hold its lock.
-        with lock(root, 'research-worker-service', nonblocking=True) as free:
-            if free:
-                return unavailable
-        return dict(value['health'], execution_process='separate', pid=value['pid'],
-                    session_id=value['session_id'], heartbeat_age_seconds=age)
-    except (OSError, ValueError, KeyError, TypeError):
-        return unavailable
-
+    from services.worker_status import observe
+    return observe(root)
 
 class WebResearchJobs(ObservedResearchJobs):
     """Durable commands and projections only. Web lifetime cannot stop execution."""

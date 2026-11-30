@@ -10,8 +10,8 @@ jobs:
   release:
     if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-24.04
-    # Match validation's allowance for the complete isolated suite.
-    timeout-minutes: 90
+    # Release additionally runs the complete matched worker-pool matrix.
+    timeout-minutes: 180
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
@@ -28,6 +28,8 @@ jobs:
         run: python tools/run_release_checks.py
       - name: Require exact saved-science equivalence before packaging
         run: python tools/benchmark_shared_inputs.py --baseline-ref c4ee0e8b26605cc042ea8e42cafe27b438798d5f --output shared-input-equivalence.json
+      - name: Require native and pooled science equivalence before packaging
+        run: python tools/benchmark_worker_pool.py --workers 1,4,8,16,20 --jobs 20 --lineage packed_v1 --output worker-pool-equivalence.json
       - name: Package verified source
         run: python tools/release_bundle.py build --output dist/gambit-${{ github.sha }}.tar.gz
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
@@ -37,6 +39,7 @@ jobs:
             dist/*
             release-checks.json
             shared-input-equivalence.json
+            worker-pool-equivalence.json
           if-no-files-found: error
           retention-days: 30
       - name: Explain deployment boundary

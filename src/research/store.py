@@ -12,6 +12,19 @@ FOLDERS={'relationship':'signal_library/relationships','trial':'trial_ledger/rec
 PREFIX={'relationship':'RELATIONSHIP','trial':'TRIAL','admission':'ADMISSION','validation':'VALIDATION',
  'plan':'RESEARCHPLAN','exposure':'EXPOSURE','link':'RESEARCHLINK','implementation':'RESEARCHIMPLEMENTATION'}
 
+def record_value(kind,key,body):
+    """Pure native constructor shared by direct and fenced publication paths."""
+    record=scientific({'schema_version':'0.8.0','record_type':'research_'+kind,'version':'1.0.0',
+        'id':PREFIX[kind]+'_'+digest(key),'scientific_key':key,'body':body})
+    record['record_sha256']=digest(record)
+    return record
+
+def artifact_value(key,members):
+    body={'schema_version':'0.8.0','record_type':'research_artifact','version':'1.0.0',
+          'scientific_key_sha256':digest(key),'members':members}
+    body['id']='ARTIFACT_'+digest(body)
+    return body
+
 def inside(root,relative):
     root=Path(root).resolve();p=(root/relative).resolve()
     if not p.is_relative_to(root):raise ResearchError('Storage path escapes workspace')
@@ -69,9 +82,7 @@ class ResearchStore:
         return inside(self.root,'storage/catalog/'+FOLDERS[kind]+'/'+identity+'.json')
     @measure('publication.record')
     def put(self,kind,key,body):
-        record=scientific({'schema_version':'0.8.0','record_type':'research_'+kind,'version':'1.0.0',
-            'id':PREFIX[kind]+'_'+digest(key),'scientific_key':key,'body':body})
-        record['record_sha256']=digest(record)
+        record=record_value(kind,key,body)
         install_bytes(self.path(kind,record['id']),canonical(record)+b'\n');return record
     def get(self,kind,identity):
         p=self.path(kind,identity);record=read_json(p)
@@ -94,9 +105,7 @@ class ResearchStore:
     @measure('publication.artifact')
     def artifact(self,key,values):
         members=[self.payload(k,v) for k,v in sorted(values.items())]
-        body={'schema_version':'0.8.0','record_type':'research_artifact','version':'1.0.0',
-              'scientific_key_sha256':digest(key),'members':members}
-        body['id']='ARTIFACT_'+digest(body)
+        body=artifact_value(key,members)
         install_bytes(inside(self.root,'storage/catalog/trial_artifacts/'+body['id']+'/manifest.json'),canonical(body)+b'\n')
         return body
     @measure('verification.trial_artifact')

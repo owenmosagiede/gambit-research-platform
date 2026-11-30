@@ -223,6 +223,8 @@ def _prepare_prices(root, item, implementation):
 
 
 def price_inputs(root, member, plan, period):
+    from . import series
+    if series.source_active(root):return series.phase_prices(root,member,plan,period)
     phase = _phase(plan, period)
     request = _price_request(member, plan, phase, period)
     manifest = store.open_artifact(root, descriptor(request['kind'], request['inputs'], _implementation(root)))
@@ -231,6 +233,8 @@ def price_inputs(root, member, plan, period):
 
 
 def schedule(root, member, plan, period):
+    from . import series
+    if series.source_active(root):return series.phase_prices(root,member,plan,period,schedule_only=True)
     phase = _phase(plan, period)
     request = _price_request(member, plan, phase, period)
     manifest = store.open_artifact(root, descriptor(request['kind'], request['inputs'], _implementation(root)))
@@ -290,6 +294,8 @@ def prepare(root, requirement, implementation, *, plan=None, request_id=None, ad
 def read(root, member, plan, period, horizon):
     phase = _phase(plan, period, horizon)
     request = _spot_request(member, plan, phase, period, horizon)
+    from . import series
+    if series.active():return series.read(root,request)
     _consumer_authorize(root, request)
     manifest = store.open_artifact(root, descriptor(request['kind'], request['inputs'], _implementation(root)))
     return list(store.read_rows(root, manifest, 'observations')), store.read_json(root, manifest, 'exclusions')
@@ -298,6 +304,8 @@ def read(root, member, plan, period, horizon):
 def read_total(root, member, plan, period, horizon):
     phase = _phase(plan, period, horizon)
     request = _total_request(member, plan, phase, period, horizon)
+    from . import series
+    if series.active():return series.read(root,request)
     _consumer_authorize(root, request)
     manifest = store.open_artifact(root, descriptor(request['kind'], request['inputs'], _implementation(root)))
     value = store.read_json(root, manifest, 'result')

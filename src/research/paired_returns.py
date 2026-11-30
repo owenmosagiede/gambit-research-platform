@@ -139,12 +139,30 @@ def branch_data(root,plan,data,family,phase,horizon):
     result['lineage']['paired_spot_plan_id']=plan['plan_id']
     return result
 
-def execute(jobs,rid,plan,adapter,prepare,profile,implementation):
+def execute(jobs,rid,plan,adapter,prepare,profile,implementation,*,phase_limit=None):
     from research.direction import discovery_binding
     from data.shared_inputs import current
     context = current(jobs.root)
     reuse_saved = context is not None and context.role == 'consumer'
+    if phase_limit not in (None,'P1','P2'):raise ResearchError('Unknown paired request phase')
+    if phase_limit is not None and not reuse_saved:
+        raise ResearchError('Phased paired execution requires verified shared consumers')
     branches={f:branch_plan(plan,f) for f in FAMILIES};states={};links=[];pending=[]
+    if phase_limit is not None:
+        checkpoint=getattr(jobs._execution_snapshot,'value',{})
+        if checkpoint.get('request_id')==rid:links=deepcopy(checkpoint.get('results',[]))
+        for row in jobs._read_job(rid).get('horizons',[]):
+            if 'paired_targets' in row:states[str(row['horizon'])]=deepcopy(row['paired_targets'])
+    def retain(link):
+        if phase_limit is None:
+            links.append(ref(link));return
+        relation=link['body']['relationship']
+        related=[jobs.store.resolve('link',item) for item in links
+                 if jobs.store.resolve('link',item)['body']['relationship']==relation]
+        score=lambda value:(len(value['body']['trial_results']),len(value['body'].get('validation_results',[])))
+        if related and max(map(score,related))>score(link):return
+        links[:]=[item for item in links if jobs.store.resolve('link',item)['body']['relationship']!=relation]
+        links.append(ref(link))
     def update(h,f,**changes):
         states.setdefault(str(h),{family:{'p1_status':'pending','p2_status':'pending'} for family in FAMILIES})[f].update(changes)
         horizons=[]
@@ -159,7 +177,8 @@ def execute(jobs,rid,plan,adapter,prepare,profile,implementation):
             h['p1_status']=='complete' and h['p2_status']=='complete' for h in horizons)},results=links)
     for horizon in plan['horizons']:
         jobs._check(rid);prepared=None
-        jobs._update(rid,status='p1',stage='P1',message=f'Paired spot and modelled total-return discovery: {horizon} weekdays.')
+        if phase_limit!='P2':
+            jobs._update(rid,status='p1',stage='P1',message=f'Paired spot and modelled total-return discovery: {horizon} weekdays.')
         common=None
         for family in FAMILIES:
             branch=branches[family]
@@ -173,8 +192,10 @@ def execute(jobs,rid,plan,adapter,prepare,profile,implementation):
             saved = jobs._saved_phase_result(rid, relationship, 'P1') if reuse_saved else None
             if saved is not None:
                 trial, admission = saved['trial'], saved['admission']
-                links.append(ref(saved['link']))
+                retain(saved['link'])
             else:
+                if phase_limit=='P2':
+                    raise ResearchError('P2 task requires every committed paired P1 branch')
                 if prepared is None:prepared=prepare('P1',horizon)
                 update(horizon,family,p1_status='running')
                 jobs._record_access(rid,branch,'P1',horizon)
@@ -185,21 +206,27 @@ def execute(jobs,rid,plan,adapter,prepare,profile,implementation):
                 decision=trial['body']['admission']
                 admission=jobs.store.put('admission',{'trial':ref(trial)}, {'trial':ref(trial),'relationship':ref(relationship),
                     'decision':decision,'evidence':trial['body'].get('evidence',{}),'reason_codes':trial['body'].get('reason_codes',[])})
-                links.append(ref(jobs._link(relationship,trial,admission)))
+                retain(jobs._link(relationship,trial,admission))
             decision=trial['body']['admission']
-            update(horizon,family,p1_status=decision,p2_status='pending' if decision=='admitted' else 'not_admitted')
+            prior=states.get(str(horizon),{}).get(family,{})
+            p2_status=prior.get('p2_status','pending') if phase_limit is not None and decision=='admitted' else 'pending'
+            update(horizon,family,p1_status=decision,p2_status=p2_status if decision=='admitted' else 'not_admitted')
             if decision=='admitted':
                 binding=discovery_binding(trial,admission)
                 if binding is None:
                     validation=jobs.store.put('validation',{'discovery':ref(trial),'precheck':'missing_effect','profile':digest(profile)},
                         {'relationship':ref(relationship),'decision':'UNRESOLVED',
                          'reason_codes':['DISCOVERY_EFFECT_UNAVAILABLE'],'discovery_trial':ref(trial),'evaluation_trial':None})
-                    links[-1]=ref(jobs._link(relationship,trial,admission,validation=validation))
+                    if phase_limit is None:links[-1]=ref(jobs._link(relationship,trial,admission,validation=validation))
+                    else:retain(jobs._link(relationship,trial,admission,validation=validation))
                     update(horizon,family,p2_status='UNRESOLVED')
                     continue
                 update(horizon,family,discovery_direction=binding['direction'])
                 pending.append((horizon,family,relationship,trial,admission,binding))
     # All P1 branches/horizons above are complete before validation access.
+    if phase_limit=='P1' and pending:
+        return {'phase':'P1','pending_p2':[{'horizon':h,'target_family':family}
+                for h,family,*_ in pending]}
     common_cache={}
     for horizon,family,relationship,p1,admission,direction in pending:
         jobs._check(rid);branch=branches[family]

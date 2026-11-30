@@ -23,6 +23,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]/'tools'))
 from release_bundle import verify, sha, canonical
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from backup_state import select_backup
+from worker_pool_state import quiescent as worker_pool_quiescent, requires_pool_reader
 
 ROOT = Path('/srv/gambit/research_platform')
 STATE = Path('/var/lib/gambit-releases')
@@ -58,10 +59,26 @@ def rollback_files(folder, record):
             for row in record['changes']}
 
 
+def require_pool_reader(root, prospective):
+    if not requires_pool_reader(root):
+        return
+    required = {'tools/run_research_worker.py': b'GAMBIT_WORKER_POOL_ENABLED',
+                'src/services/worker_pool_config.py': b'require_legacy_ownership',
+                'src/runtime/worker_pool_registry.py': b'SCHEMA_VERSION = 1',
+                'src/services/worker_pool.py': b'worker_pool_registry'}
+    for name, marker in required.items():
+        path = safe_target(root, name)
+        data = prospective.get(name, path.read_bytes() if path.is_file() else None)
+        if data is None or marker not in data:
+            raise RuntimeError('Unfinished pool tasks require a compatible executor; blocked ' + name)
+
+
 def plan(root, manifest, files):
     changes = []; blocked = []
     try: require_packed_reader(root, files)
     except RuntimeError as exc: blocked.append({'path': 'storage/catalog/lineage_packs', 'reason': str(exc)})
+    try: require_pool_reader(root, files)
+    except RuntimeError as exc: blocked.append({'path': 'storage/catalog/operations/worker_pool.sqlite3', 'reason': str(exc)})
     for row in manifest['files']:
         name = row['path']; folder = name.split('/')[0]; target = safe_target(root, name)
         old = sha(target.read_bytes()) if target.is_file() else None
@@ -217,6 +234,7 @@ def restart(machine):
 
 def restore(machine, folder, record):
     require_packed_reader(machine.root, rollback_files(folder, record))
+    require_pool_reader(machine.root, rollback_files(folder, record))
     for row in reversed(record['changes']):
         path = safe_target(machine.root, row['path'])
         # Repeated recovery is safe; unrelated edits must never be overwritten.
@@ -290,6 +308,7 @@ def _apply(machine, manifest, files, expected_plan):
         try:
             with ExitStack() as locks:
                 for name in LOCKS: guard(locks, machine.root/'storage/catalog/operations'/(name+'.lock'))
+                locks.enter_context(worker_pool_quiescent(machine.root))
                 machine.idle()
                 if plan(machine.root, manifest, files) != proposal: raise RuntimeError('Live code changed after preflight')
                 folder.mkdir(exist_ok=False)
@@ -332,6 +351,7 @@ def _apply(machine, manifest, files, expected_plan):
                 can_restart = False
                 with ExitStack() as locks:
                     for name in LOCKS: guard(locks, machine.root/'storage/catalog/operations'/(name+'.lock'))
+                    locks.enter_context(worker_pool_quiescent(machine.root))
                     restore(machine, folder, receipt)
                 can_restart = True
                 restart(machine); machine.health()
@@ -358,6 +378,7 @@ def _rollback(machine, release_id):
     with release_quiescent(machine):
         record = json.loads((folder/'receipt.json').read_text())
         require_packed_reader(machine.root, rollback_files(folder, record))
+        require_pool_reader(machine.root, rollback_files(folder, record))
         machine.backup_ready(); machine.idle()
         states = [machine.status(u) for u in UNITS]
         if states == ['active', 'active']: stop_idle(machine)
@@ -365,6 +386,7 @@ def _rollback(machine, release_id):
         try:
             with ExitStack() as locks:
                 for name in LOCKS: guard(locks, machine.root/'storage/catalog/operations'/(name+'.lock'))
+                locks.enter_context(worker_pool_quiescent(machine.root))
                 machine.idle(); restore(machine, folder, record)
             restart(machine); machine.health()
             record['status'] = 'rolled_back'; atomic(folder/'receipt.json', canonical(record), mode=0o600)

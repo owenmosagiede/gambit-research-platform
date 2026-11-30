@@ -1,5 +1,21 @@
 # Specification decisions and implementation gates
 
+> 28 November 2026 worker-pool design decision: the user requests an updated
+> specification for workers that select compatible Target bundles, prepare/reuse
+> inputs, execute member jobs concurrently and publish results safely. The user
+> explicitly defers implementation until the macro batches finish. The owning
+> contract is [Spec 10](../specs/10_runtime_recovery_storage.md#planned-target-bundle-worker-pool),
+> with [28](../specs/28_shared_input_preparation.md#planned-worker-pool-amendment)
+> and [23](../specs/23_p1_p2_submit_execution.md#planned-target-bundle-execution).
+> Atomic per-task claims, fencing, private staging, immutable publication, own-job
+> P2 admission and recovery without overwriting completed results are requirements.
+> Local SQLite claim authority, phase-safe series/views, brokered publication,
+> fairness/lease defaults and the staged capacity plan are engineering design
+> choices requiring implementation and qualification. Twenty workers and the
+> discussed 32-vCPU/64-GiB host are targets to benchmark, not proven capacity or an
+> approved purchase. No new research programme, executor, service or deployment
+> is started by this amendment; current macro work retains its frozen authority.
+
 > Subsequent 27 November 2026 incremental-value decision: the user requires P3
 > to measure each signal's incremental value to the model containing it, preserve
 > this as metadata, and support a Signal Library ranked greatest to least by
@@ -140,3 +156,20 @@ price basis, live/executable readiness or FTMO account eligibility. Direct and i
 carry these limitations just as crosses do. Successful recipe registration alone does not
 make an instrument or Target ready. Coverage, missing/invalid/pending outcomes and actual
 stored labels must be reported independently for every approved combination.
+
+
+## Target-bundle worker-pool implementation, 29 November 2026
+
+The user authorised implementation after completion of the macro batches. Native
+rosters and completion receipts were verified for all 20 annual-state-change and
+229 core/trade requests, preserving their original executor and saved results.
+The new source mode is explicitly opt-in and disabled by default. Research
+programmes remain held during implementation and qualification. Neither twenty
+production workers nor a host purchase/resize is implied by this work.
+
+The coordinator owns the versioned registry and authoritative writes; subprocess
+workers receive exclusive fenced preparation or request-phase claims and private
+staging. Compatible phase-safe Target series support exact request views. Native
+scientific identities, policies and numerical kernels remain unchanged. Recovery,
+read-only real-input comparisons, full local/hosted checks and controlled release
+remain required; see [worker-pool release qualification](worker-pool-release.md).
