@@ -5,6 +5,7 @@ only a precise read proof survives until the caller's existing acceptance fence.
 """
 from contextlib import contextmanager
 from contextvars import ContextVar
+from copy import deepcopy
 from dataclasses import dataclass, field
 import json
 import fcntl
@@ -117,7 +118,7 @@ class RecordReads:
             for path in proof.files:
                 with reading(Path(path)): pass
             for local in self._loads: local.merge(proof)
-            return json.loads(data), dict(binding)
+            return json.loads(data), deepcopy(binding)
         proof = ReadProof(); self._loads.append(proof)
         try:
             value = loader()
@@ -130,7 +131,7 @@ class RecordReads:
             size = _size(data)+_size(binding)+_size(key)+proof.retained_bytes+256
             if (len(self.values) < self.max_entries and self.bytes+size <= self.max_bytes
                     and len(proof.files)+len(proof.ancestors) <= self.max_entry_paths):
-                self.values[key] = (data, dict(binding), proof); self.bytes += size
+                self.values[key] = (data, deepcopy(binding), proof); self.bytes += size
             return value, binding
         finally:
             self._loads.pop()

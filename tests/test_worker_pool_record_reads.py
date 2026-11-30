@@ -52,6 +52,24 @@ class RecordReadTests(unittest.TestCase):
             returned=self.store.resolve('trial',ref(value))
             self.assertEqual(returned,value);self.assertIsInstance(returned['body']['text'],str)
 
+    def test_native_accepted_nested_reference_cannot_alias_the_private_binding(self):
+        from research.contracts import digest
+        value=self.store.put('trial',{'nested_version':1},{})
+        value['version']=['native-accepted',{'nested':[1]}]
+        value['record_sha256']=digest({k:v for k,v in value.items() if k!='record_sha256'})
+        self.store.path('trial',value['id']).write_bytes(canonical(value)+b'\n')
+        binding=ref(value)
+        self.assertEqual(self.store.resolve('trial',binding),value)
+        with operation(self.root):
+            first=self.store.get('trial',value['id'])
+            first['version'][1]['nested'].append(2)
+            forged=deepcopy(binding);forged['version']=first['version']
+            with self.assertRaises(ResearchError):self.store.resolve('trial',forged)
+            hit=self.store.resolve('trial',binding)
+            self.assertEqual(hit,value)
+            hit['version'][1]['nested'].append(3)
+            self.assertEqual(self.store.resolve('trial',binding),value)
+
     def test_same_operation_valid_record_replacement_cannot_rebind_first_observation(self):
         with self.assertRaises(ChangedRecord):
             with operation(self.root):
