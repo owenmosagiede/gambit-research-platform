@@ -20,7 +20,7 @@ SUITES = [
     'test_shared_input_equivalence', 'test_shared_adapter_equivalence', 'test_shared_input_review',
     'test_fx_carry',
     'test_panel_import',
-    'test_fx_funding', 'test_paired_returns',
+    'test_fx_funding', 'test_paired_returns', 'test_stored_panel_admission',
     'test_research_metrics',
     'test_fx_value',
     'test_fx_currency', 'test_fx_currency_migration', 'test_fx_migration_index', 'test_fx_catalog_preflight', 'test_fx_migration_control', 'test_feature_resolution',

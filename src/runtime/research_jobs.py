@@ -37,6 +37,20 @@ def implementation():
             files[p.relative_to(base).as_posix()]=hashlib.sha256(p.read_bytes()).hexdigest()
     return {'profile':'research_execution_0.8','files':files,'numeric_environment':{'python':__import__('sys').version},'fingerprint':digest(files)}
 
+def _requires_feature_manifest_index(root, feature):
+    """Only verified stored-panel inputs can omit the legacy price catalogue.
+
+    Native freeze independently rechecks the binding and every selected input.
+    Unreadable or changed metadata keeps the original fail-closed intake path.
+    """
+    from research.feature_applications import binding_for, PANEL_SERIES
+    try:
+        _, application = binding_for(root, feature)
+        return application['kind'] != PANEL_SERIES
+    except (AttributeError, KeyError, OSError, TypeError, ValueError):
+        return True
+
+
 class ResearchJobs:
     def __init__(self,root,*,adapter=None,kernels=None,start_worker=False):
         self.root=Path(root).resolve();self.store=ResearchStore(root)
@@ -399,7 +413,9 @@ class ResearchJobs:
         index=IdentityIndex(self)
         path=self._submission_path(rid)
         prefetched = None
-        if self.adapter is None and momentum_parent is None and not (path.exists() or index.journal_path(rid).exists()):
+        if (self.adapter is None and momentum_parent is None
+                and not (path.exists() or index.journal_path(rid).exists())
+                and _requires_feature_manifest_index(self.root, intent['feature'])):
             from research.inputs import feature_manifest_routes
             try:
                 with measure('intake.feature_manifest_prefetch'):
