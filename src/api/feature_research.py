@@ -4,13 +4,12 @@ No statistics, decisions, identities or stored records are changed. Large sample
 are fetched only for the selected trial; table pages retain exact stored rows.
 """
 from copy import deepcopy
-import hashlib
-import json
 import math
 import re
 
 from research.contracts import ResearchError, ref
-from research.store import ResearchStore, inside
+from research.store import ResearchStore
+from research.evidence_storage import Payload
 from data.feature_store import FeatureStore
 from api.research_labels import scope_label
 
@@ -66,13 +65,7 @@ def _artifacts(store, trial, wanted):
             seen.add(role)
             if role not in wanted:
                 continue
-            sha = member['blob_sha256']
-            data = inside(store.root, f'storage/payloads/sha256/{sha[:2]}/{sha}.json').read_bytes()
-            # Verify the same bytes used in the presentation, including a change
-            # between manifest verification and reading this selected member.
-            if hashlib.sha256(data).hexdigest() != sha or len(data) != member['byte_count']:
-                raise ResearchError('Artifact changed during reading')
-            values[role] = json.loads(data)
+            values[role] = Payload(store.root, member)
     return values
 
 
@@ -100,37 +93,38 @@ def trial_evidence(root, trial_id, role=None, offset=0):
     base = {'schema_version': '1.0.0', 'authority': ref(trial),
             'artifact_manifests': trial['body']['artifact_manifests']}
     if role is not None:
-        rows = values.get(role)
-        if rows is not None and not isinstance(rows, list):
-            raise ResearchError('Invalid table evidence')
-        return dict(base, role=role, available=rows is not None, offset=offset,
-                    total=len(rows) if rows is not None else None, limit=100,
-                    rows=(rows or [])[offset:offset + 100])
+        payload = values.get(role)
+        page = []; total = 0
+        if payload is not None:
+            for row in payload.rows():
+                if offset <= total < offset+100: page.append(row)
+                total += 1
+        return dict(base, role=role, available=payload is not None, offset=offset,
+                    total=total if payload is not None else None, limit=100, rows=page)
     body = trial['body']
     source = values.get('cross_sectional_ic_history' if is_cs else 'aligned_sample')
     chart = {'kind': 'cumulative_rank_ic' if is_cs else 'scatter', 'points': [],
              'available': source is not None, 'total_count': 0, 'display_count': 0,
              'sampling': 'all observations'}
-    points = []
-    cumulative = 0.0
-    for row in source or []:
-        try:
-            x = row.get('anchor_date', row.get('date')) if is_cs else float(row['feature'])
-            y = float(row['rank_ic'] if is_cs else row['target'])
-            if not math.isfinite(y) or (not is_cs and not math.isfinite(x)):
-                continue
-        except (ValueError, TypeError, KeyError):
-            continue
-        if is_cs:
-            cumulative += y
-        points.append({'x': x, 'y': cumulative if is_cs else y,
-                       'date': row.get('anchor_date', row.get('date'))})
-    chart['total_count'] = len(points)
-    # CS cumulative sums use every stored usable date. TS scatter rendering is
-    # bounded; this changes display density only, never regression or evidence.
-    if not is_cs and len(points) > 1200:
-        points = [points[round(i * (len(points)-1) / 1199)] for i in range(1200)]
+    def usable():
+        cumulative = 0.0
+        for row in source.rows() if source is not None else ():
+            try:
+                x = row.get('anchor_date', row.get('date')) if is_cs else float(row['feature'])
+                y = float(row['rank_ic'] if is_cs else row['target'])
+                if not math.isfinite(y) or (not is_cs and not math.isfinite(x)): continue
+            except (ValueError, TypeError, KeyError): continue
+            if is_cs: cumulative += y
+            yield {'x': x, 'y': cumulative if is_cs else y,
+                   'date': row.get('anchor_date', row.get('date'))}
+    # Count without retaining the aligned sample, then select the same stored
+    # indices as the historical API. CS returns its existing complete curve.
+    count = sum(1 for _ in usable())
+    selected = {round(i*(count-1)/1199) for i in range(1200)} if not is_cs and count > 1200 else None
+    points = [p for i,p in enumerate(usable()) if selected is None or i in selected]
+    chart['total_count'] = count
+    if selected is not None:
         chart['sampling'] = '1200 evenly spaced stored rows; statistics use the full sample'
     chart.update(points=points, display_count=len(points))
-    return dict(base, chart=chart, artifacts={key: _small(values[key]) for key in
+    return dict(base, chart=chart, artifacts={key: _small(values[key].json()) for key in
         ('stability', 'blocks', 'leaveouts', 'robustness_slices', 'scheduled_hac') if key in values})

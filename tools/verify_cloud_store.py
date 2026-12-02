@@ -18,6 +18,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'src'))
 from data.alfred_onboarding import stable_read, strict_json
 from data.transformations.identity import reference as feature_reference
 from research.contracts import ref as research_reference
+from research.evidence_storage import Payload, file_digest
 
 REFERENCE_FIELDS = {'id', 'version', 'content_sha256'}
 
@@ -36,6 +37,7 @@ def reference_key(value):
 
 def graph(root, *, progress=lambda value: None):
     root = Path(root).resolve()
+    research_payloads = set(); other_payloads = set()
     records = {}; required = {}; payloads = {}; counts = Counter(); files = 0
     errors = []; started = time.monotonic()
     for directory in ('definitions', 'storage/catalog', 'config'):
@@ -53,15 +55,22 @@ def graph(root, *, progress=lambda value: None):
                     else:
                         ref = research_reference(value)
                     records.setdefault(reference_key(ref), relative)
+            if relative.startswith('storage/catalog/research_payload_encodings/'):
+                logical = (value.get('logical_sha256'), 'json', value.get('decoded_bytes'))
+                if path.stem != logical[0]: raise ValueError('Encoding catalogue path differs')
+                Payload(root, {'blob_sha256':logical[0], 'format':'json', 'byte_count':logical[2]}).verify()
+                research_payloads.add(logical); payloads.setdefault(logical,relative)
             for node in nested(value):
                 if set(node) == REFERENCE_FIELDS:
                     required.setdefault(reference_key(node), relative)
                 if {'blob_sha256', 'format', 'byte_count'} <= node.keys():
                     key = (node['blob_sha256'], node['format'], node['byte_count'])
                     payloads.setdefault(key, relative)
+                    (research_payloads if relative.startswith('storage/catalog/trial_artifacts/') else other_payloads).add(key)
                 # ALFRED receipt evidence uses its original, versioned envelope.
                 if set(node) == {'sha256', 'byte_count', 'row_count'}:
                     payloads.setdefault((node['sha256'], 'json', node['byte_count']), relative)
+                    other_payloads.add((node['sha256'], 'json', node['byte_count']))
             if files % 10000 == 0:
                 progress({'stage': 'catalog', 'files': files, 'elapsed_seconds': round(time.monotonic() - started, 1)})
     for ref, origin in required.items():
@@ -74,13 +83,15 @@ def graph(root, *, progress=lambda value: None):
         path = root / f'storage/payloads/sha256/{sha[:2]}/{sha}.{extension}'
         if path.is_symlink() or not path.resolve().is_relative_to(root):
             raise ValueError('Payload path escapes root')
-        if not path.is_file():
-            errors.append({'kind': 'missing_local_payload', 'sha256': sha, 'format': extension, 'origin': origin})
-            continue
         try:
-            data = stable_read(path, sha)
-            if len(data) != size: raise ValueError('Payload length differs')
-        except ValueError:
+            if (sha,extension,size) in research_payloads:
+                Payload(root, {'blob_sha256':sha,'format':extension,'byte_count':size}).verify()
+            if (sha,extension,size) not in research_payloads or (sha,extension,size) in other_payloads:
+                if file_digest(path) != (sha,size): raise ValueError('Payload length or checksum differs')
+        except FileNotFoundError:
+            errors.append({'kind':'missing_local_payload','sha256':sha,'format':extension,'origin':origin})
+            continue
+        except (OSError, ValueError):
             errors.append({'kind': 'payload_checksum_or_size_mismatch', 'sha256': sha, 'origin': origin})
             continue
         verified_payloads += 1; payload_bytes += size

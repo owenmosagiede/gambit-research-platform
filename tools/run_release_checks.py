@@ -13,6 +13,7 @@ import time
 
 ROOT = Path(__file__).resolve().parents[1]
 SUITES = [
+    'test_evidence_storage', 'test_evidence_scientific_equivalence',
     'test_shared_input_store', 'test_shared_funding', 'test_shared_targets',
     'test_input_preparation', 'test_shared_input_runtime', 'test_shared_input_operations',
     'test_shared_followup_inputs', 'test_owned_attempt',
