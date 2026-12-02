@@ -40,7 +40,8 @@ protocols are unchanged, even though raw and research objects share a namespace.
 The writer streams exactly the existing canonical serialization, preserving
 `.17g` float strings, sorted string keys, original row order, nulls, Unicode
 escaping and the final newline. It hashes and synchronizes a private stage.
-Compression streams fixed-size chunks, then compares every reconstructed byte
+Field-name escaping uses a bounded pure encoding table (256 keys, each at most
+256 characters); it contains no execution state or input bindings. Compression streams fixed-size chunks, then compares every reconstructed byte
 with that stage and rechecks its identity. The immutable physical object is
 installed and synchronized before its encoding record. Artifact manifests are
 published afterward using the original logical member. Uncommitted objects and

@@ -5,6 +5,7 @@ commit markers, published after their physical CAS object. No loose-file fallbac
 is allowed after a catalogue entry has committed. Readers never write indexes.
 """
 from contextlib import contextmanager
+from functools import lru_cache
 import gzip
 import hashlib
 import io
@@ -71,6 +72,13 @@ def enabled(root):
     return True
 
 
+@lru_cache(maxsize=256)
+def _encoded_key(key):
+    # Called only for string keys <=256 characters: at most 384 KiB of encoded
+    # characters plus bounded Python overhead. Pure escaping, never job state.
+    return json.encoder.encode_basestring_ascii(key).encode('ascii')
+
+
 def canonical_chunks(value):
     """Byte-identical to contracts.canonical, without a second full value tree.
 
@@ -80,14 +88,21 @@ def canonical_chunks(value):
     kind = type(value)
     if kind is float:
         if not math.isfinite(value): raise ResearchError('Nonfinite research number')
-        yield from canonical_chunks(format(value, '.17g'))
+        yield json.encoder.encode_basestring_ascii(format(value, '.17g')).encode('ascii')
     elif kind is str:
-        yield b'"'
-        for at in range(0, len(value), 4096):
-            yield json.dumps(value[at:at+4096], ensure_ascii=True)[1:-1].encode('ascii')
-        yield b'"'
-    elif kind in (int, bool, type(None)):
-        yield json.dumps(value, allow_nan=False).encode('ascii')
+        if len(value) <= 4096:
+            yield json.encoder.encode_basestring_ascii(value).encode('ascii')
+        else:
+            yield b'"'
+            for at in range(0, len(value), 4096):
+                yield json.encoder.encode_basestring_ascii(value[at:at+4096])[1:-1].encode('ascii')
+            yield b'"'
+    elif kind is int:
+        yield str(value).encode('ascii')
+    elif kind is bool:
+        yield b'true' if value else b'false'
+    elif kind is type(None):
+        yield b'null'
     elif kind in (list, tuple):
         yield b'['
         for i, child in enumerate(value):
@@ -99,7 +114,8 @@ def canonical_chunks(value):
         yield b'{'
         for i, key in enumerate(sorted(value)):
             if i: yield b','
-            yield from canonical_chunks(key)
+            if len(key) <= 256: yield _encoded_key(key)
+            else: yield from canonical_chunks(key)
             yield b':'
             yield from canonical_chunks(value[key])
         yield b'}'

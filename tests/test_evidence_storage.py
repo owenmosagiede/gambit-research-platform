@@ -39,11 +39,20 @@ class EvidenceStorageTests(unittest.TestCase):
 
     def test_canonical_stream_exact_for_numeric_missing_unicode_nested_values(self):
         rng=random.Random(8)
-        values=[None, True, False, 0, -112, 1.0, -0.0, 1e-310, 1e308, {'x':(None,1.1,'\\\n\"\t\r\b\f/😀\ud800')}, 'é'*10000]
+        values=[None, True, False, 0, -112, 1.0, -0.0, 1e-310, 1e308, {'x':(None,1.1,'\\\n\"\t\r\b\f/😀\ud800')}, 'é'*10000, {'é'*5000:None}]
         for _ in range(200): values.append({'z':[rng.random(),None,rng.randint(-100,100)],'a':{'b':'é'+chr(rng.randrange(0,65536))}})
         for v in values: self.assertEqual(b''.join(e.canonical_chunks(v)),canonical(v))
         for v in (float('inf'),float('nan'),{1:'bad'},set()):
             with self.assertRaises(ResearchError): b''.join(e.canonical_chunks(v))
+
+    def test_field_name_encoding_memoization_is_pure_and_bounded(self):
+        e._encoded_key.cache_clear()
+        value={str(i)+'é'*200:None for i in range(500)}
+        self.assertEqual(b''.join(e.canonical_chunks(value)),canonical(value))
+        self.assertEqual(e._encoded_key.cache_info().maxsize,256)
+        self.assertEqual(e._encoded_key.cache_info().currsize,256)
+        self.assertEqual(b''.join(e.canonical_chunks({'x'*5000:1})),canonical({'x'*5000:1}))
+        self.assertEqual(e._encoded_key.cache_info().currsize,256)
 
     def test_default_writer_is_backward_compatible_and_streams_large_value(self):
         value=[{'a':1.1,'x':None}]*100000
