@@ -22,7 +22,7 @@ PROTOCOL = 'gambit_research_evidence_gzip_v1'
 CATALOG = 'storage/catalog/research_payload_encodings'
 ACTIVATION = 'storage/catalog/research_payload_storage/activation.json'
 CHUNK = 65536
-MIN_BYTES = 1024 * 1024
+MIN_BYTES = 64 * 1024
 HEX = re.compile(r'[0-9a-f]{64}\Z')
 
 

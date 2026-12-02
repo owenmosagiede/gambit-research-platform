@@ -24,13 +24,13 @@ keeps new publication in the old representation. The activation file at
 `storage/catalog/research_payload_storage/activation.json` is exactly:
 
 ```json
-{"gzip_level":6,"minimum_decoded_bytes":1048576,"protocol":"gambit_research_evidence_gzip_v1"}
+{"gzip_level":6,"minimum_decoded_bytes":65536,"protocol":"gambit_research_evidence_gzip_v1"}
 ```
 
 This separately reviewed operational activation must follow installation and
 qualification of all compatible readers and the deployment/rollback controller
 compatibility guard. It is not implicitly installed by an application deploy.
-New payloads below 1 MiB, or without a net file-block saving including a catalogue
+New payloads below 64 KiB, or without a net file-block saving including a catalogue
 block, stay loose. Already published loose content is reused; enabling the
 writer does not convert existing files. Raw-source payloads and prepared-input
 protocols are unchanged, even though raw and research objects share a namespace.
@@ -106,3 +106,13 @@ The owned execution-attempt bookkeeping implementation and all scientific
 input verification, P1/P2 access controls and immutable requests remain intact.
 Future program continuation must preserve accepted requests and implementation
 epochs; never force a frozen request through a different implementation.
+
+The threshold was selected from complete request measurements, rather than the
+original four samples. An initial 1 MiB candidate left worthwhile smaller
+objects loose. In the same six CFTC and six ETF requests, encoding the 64 KiB to
+1 MiB objects recovered an additional 4,198,400 and 7,286,784 allocated bytes,
+respectively, including encoding catalogue blocks. That incremental encoding,
+exact comparison and publication cost averaged approximately 0.21 s/CFTC request
+and 0.36 s/ETF request at the qualification host's limits. These measurements
+select the threshold; the final candidate still requires its complete benchmark
+and release gates, and they are not a whole-store compression ratio.
