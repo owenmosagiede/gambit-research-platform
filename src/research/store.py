@@ -104,7 +104,9 @@ class ResearchStore:
         if ref(a)!=reference or a['id']!='ARTIFACT_'+digest({k:v for k,v in a.items() if k!='id'}):raise ResearchError('Artifact manifest mismatch')
         from .evidence_storage import Payload
         for m in a['members']:
-            Payload(self.root,m).verify()
+            try:Payload(self.root,m).verify()
+            except ResearchError as exc:
+                raise ResearchError('Artifact corruption: '+str(exc)) from exc
         return a
     def results_for_recipe(self,recipe_id):
         """Read authority by exact recipe ID; indexes/projections are not metrics."""
