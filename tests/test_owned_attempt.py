@@ -90,7 +90,8 @@ class OwnedAttemptTests(unittest.TestCase):
         self.running()
         with self.owned() as state:
             self.other.cancel(self.rid)
-            self.assertTrue(self.jobs._cancelled(self.rid))
+            with patch.object(self.jobs,'_events',side_effect=AssertionError('cancellation archive replay')):
+                self.assertTrue(self.jobs._cancelled(self.rid))
             with self.assertRaises(AttemptCancelled): self.jobs._update(self.rid,status='succeeded')
             self.jobs._update(self.rid,status='cancelled',stage='cancelled')
             self.assertFalse(state.valid)

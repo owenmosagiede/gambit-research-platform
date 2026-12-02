@@ -41,7 +41,11 @@ their existing format and durable publication order. Memory advances only after
 both publications succeed and the new exact head is checked.
 
 A changed witness triggers full verification. The previously verified prefix must
-still exist. Verified concurrent cancellation can be adopted; other unexpected
+still exist. Ordinary concurrent cancellation first uses bounded incremental
+verification: at most eight new events link back to the known tail, and the
+selected attempt's bounded directory membership must match exactly. This route
+does not discover unrelated history. Missing projections, interrupted publication
+and inconsistent controls retain full replay. Verified cancellation can be adopted; other unexpected
 transitions or changed attempts end this invocation without stale error-handler
 publication. In particular, an event-directory change detects an event published
 before a crash prevented its projection update. Ambiguous publication also ends

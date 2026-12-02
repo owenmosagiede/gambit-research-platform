@@ -4,6 +4,7 @@ Events remain authority. Fixed-path witnesses only detect changes; a changed
 witness requires replay, never acceptance of an unverified projection.
 """
 from copy import deepcopy
+import os
 import stat
 
 from research.contracts import ResearchConflict, canonical, digest, request_id
@@ -23,6 +24,8 @@ WORKER_FIELDS = frozenset(('status', 'stage', 'message', 'blockers', 'progress',
     'horizons', 'results', 'mode', 'plan', 'shared_inputs_wait', 'shared_inputs_ready',
     'shared_input_receipts', 'shared_followup_authorization'))
 FINISHED = frozenset(('waiting_for_inputs', 'succeeded', 'failed', 'blocked', 'cancelled'))
+MAX_CONTROL_EVENTS = 8
+MAX_ATTEMPT_ENTRIES = 4096
 
 
 def signature(path):
@@ -55,6 +58,7 @@ class OwnedAttempt:
         self.incident_path = jobs._incident_path(self.submission_path)
         self.directory = jobs.root / 'storage/catalog/attempts' / self.attempt / 'events'
         self.witness = None
+        self.known_events = self._event_names()
         if self.incident_path.exists():
             raise OwnershipLost('Submission was quarantined')
         self._repair_projection()
@@ -70,6 +74,18 @@ class OwnedAttempt:
         with measure('attempt.head_probe'):
             counter('attempt.head_paths', 6)
             return tuple(signature(p) for p in self._paths())
+
+    def _event_names(self):
+        # Only the selected attempt, with a hard bound. Never discover archives.
+        names=set()
+        with os.scandir(self.directory) as entries:
+            for index,entry in enumerate(entries):
+                if index>=MAX_ATTEMPT_ENTRIES:
+                    return None
+                if entry.name.startswith('RESEVENT_') and entry.name.endswith('.json'):
+                    if not entry.is_file(follow_symlinks=False):return None
+                    names.add(entry.name)
+        return names
 
     def _repair_projection(self):
         path = self.projection_path
@@ -114,14 +130,52 @@ class OwnedAttempt:
                     raise OwnershipLost('Unexpected execution transition; re-claim required')
             self.job = latest
             self._repair_projection()
+            self.known_events = self._event_names()
             self._accept(latest)
+
+    def _control_update(self):
+        """Verify ordinary concurrent cancellation against the known prefix."""
+        with measure('attempt.control_verification'):
+            before=self._probe()
+            if (self.known_events is None or before[0]!=self.witness[0]
+                    or before[2]!=self.witness[2] or before[4:]!=self.witness[4:]
+                    or before[3] is None or before[3][:3]!=self.witness[3][:3]):
+                return False
+            latest=read_json(self.projection_path)
+            if latest.get('attempt_id')!=self.attempt:return False
+            delta=latest.get('sequence',-1)-self.job['sequence']
+            if not 1<=delta<=MAX_CONTROL_EVENTS:return False
+            sha=latest.get('event_sha256');sequence=latest['sequence'];new_names=set()
+            ignored={'sequence','event_sha256','updated_at','message','cancel_requested'}
+            fixed={k:v for k,v in self.job.items() if k not in ignored}
+            for _ in range(delta):
+                if not isinstance(sha,str) or len(sha)!=64 or any(c not in '0123456789abcdef' for c in sha):return False
+                name='RESEVENT_'+sha+'.json';path=self.directory/name
+                signature(path)
+                event=read_json(path)
+                job=dict(event['job'],sequence=event['sequence'],event_sha256=digest(event))
+                if (digest(event)!=sha or event['request_id']!=self.rid
+                        or event['sequence']!=sequence or not job.get('cancel_requested')
+                        or {k:v for k,v in job.items() if k not in ignored}!=fixed):
+                    return False
+                if sequence==latest['sequence'] and job!=latest:return False
+                new_names.add(name);sha=event['previous'];sequence-=1
+            if sha!=self.job['event_sha256'] or sequence!=self.job['sequence']:return False
+            names=self._event_names()
+            if names!=self.known_events|new_names or before!=self._probe():return False
+            self._accept(latest)
+            self.known_events=names
+            counter('attempt.external_controls_verified',delta)
+            return True
 
     def _current_locked(self):
         if not self.valid:
             raise OwnershipLost('Execution ownership has ended')
         if self._probe() != self.witness:
             try:
-                self._reconcile()
+                try:controlled=self._control_update()
+                except (OSError,ValueError,KeyError,TypeError,OwnershipLost):controlled=False
+                if not controlled:self._reconcile()
             except Exception as exc:
                 self.valid = False
                 raise OwnershipLost('Execution head requires recovery') from exc
@@ -155,6 +209,8 @@ class OwnedAttempt:
                 published = self.jobs._save(updated, verified_tail=(
                     previous['sequence'], previous['event_sha256']))
                 self._accept(published)
+                if self.known_events is not None:
+                    self.known_events.add('RESEVENT_'+published['event_sha256']+'.json')
             except Exception as exc:
                 self.valid = False
                 raise OwnershipLost('Execution publication requires recovery') from exc
