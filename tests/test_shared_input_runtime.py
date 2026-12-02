@@ -8,7 +8,7 @@ import json,time
 
 from api.research_metrics import observe_counts
 from data.shared_inputs import InvalidInput,MissingInput
-from research.store import lock
+from research.store import lock,read_json
 from runtime.research_jobs import ResearchJobs,implementation
 from services.research_worker import ServiceResearchJobs
 from test_research_runtime import Adapter,KernelSpy,intent,profile
@@ -134,7 +134,10 @@ class SharedInputRuntimeTests(TestCase):
         request=intent(mode='TS');service.submit(request);service.start()
         deadline=time.monotonic()+5
         while time.monotonic()<deadline:
-            job=service.get(request['request_id'])
+            # get() takes the writer lock; polling it here can make this test's
+            # preparation stub mistake the observing thread for a lock owner.
+            # Observe the atomic projection, then verify through get() below.
+            job=read_json(service._job_path(request['request_id']))
             if service.health()['healthy'] and job['shared_inputs_wait']['receipt'] is not None:break
             time.sleep(.01)
         self.assertTrue(service.health()['healthy'],service.health())

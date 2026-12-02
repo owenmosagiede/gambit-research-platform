@@ -195,6 +195,11 @@ class EvidenceStorageTests(unittest.TestCase):
         install_bytes(self.root/'storage/catalog/raw_fixture.json',canonical({'member':m})+b'\n')
         reviewed=plan(self.root)
         self.assertEqual(reviewed['entries'],[]);self.assertEqual(reviewed['shared_hashes_excluded'],1)
+        # Policy evidence readers accept sha256/byte_count without requiring a
+        # row_count field. Conservatively protect that raw JSON binding too.
+        (self.root/'storage/catalog/raw_fixture.json').write_bytes(canonical({'payload':{
+            'sha256':m['blob_sha256'],'byte_count':m['byte_count']}})+b'\n')
+        self.assertEqual(plan(self.root)['entries'],[])
         oversized=self.root/'storage/catalog/unknown.json'
         with oversized.open('wb') as f:f.truncate(8*1024*1024+1)
         with self.assertRaisesRegex(ResearchError,'oversized'):plan(self.root)

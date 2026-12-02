@@ -57,7 +57,7 @@ def plan(root, maximum_bytes=256*1024*1024, *, resuming=frozenset()):
             else:
                 for node in nodes(value):
                     if {'blob_sha256','format','byte_count'}<=node.keys():other.add(node['blob_sha256'])
-                    if set(node)=={'sha256','byte_count','row_count'}:other.add(node['sha256'])
+                    if {'sha256','byte_count'}<=node.keys():other.add(node['sha256'])
     selected=[]; total=0
     for sha, entry in sorted(research.items()):
         member=entry['member'];payload=Payload(root,member)
