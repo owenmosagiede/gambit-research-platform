@@ -13,6 +13,7 @@ from research.schedule import period_for
 from research.store import ResearchStore,inside,install_bytes,read_json,lock
 from research.performance import measure, counter, profiling
 from runtime.event_history import EventHistory
+from runtime.attempt_state import OwnedAttempt, OwnershipLost, AttemptCancelled
 
 ACTIVE={'queued','resolving','preparing','p1','p2','waiting_for_inputs'}
 RUNNABLE=ACTIVE-{'waiting_for_inputs'}
@@ -62,6 +63,7 @@ class ResearchJobs:
         self._shared_waiting_initialized=False
         self._shared_idle_snapshot=None;self._shared_idle_checked=0
         self._execution_snapshot=threading.local()
+        self._owned_execution=threading.local()
         if start_worker:self.start()
     RESTART_DELAYS=(1,2,4)
 
@@ -342,6 +344,10 @@ class ResearchJobs:
         install_bytes(self._job_path(rid),canonical(projection)+b'\n',mutable=True)
         return projection
     def _update(self,rid,**changes):
+        owned=self._owned_attempt(rid)
+        if owned is not None:
+            return owned.transition(lambda job:job.update(changes),
+                allow_cancel=changes.get('status')=='cancelled')
         with lock(self.root,'research-writer'):
             job=self._read_job(rid)
             if job is None:raise ResearchError('Unknown execution')
@@ -529,7 +535,8 @@ class ResearchJobs:
             job=self._append(job)
         self.wake.set();return self.public(job)
     def _cancelled(self,rid):
-        with lock(self.root,'research-writer'):job=self._read_job(rid)
+        if self.stop_event.is_set():return True
+        job=self._execution_job(rid)
         return self.stop_event.is_set() or job['cancel_requested']
     def _check(self,rid):
         if self._cancelled(rid):raise Cancelled()
@@ -621,6 +628,13 @@ class ResearchJobs:
             horizons=list(horizons),admission=admission,request_id=rid)
         state=input_preparation.status(self.root,receipt)
         if state['state']=='ready':
+            owned=self._owned_attempt(rid)
+            if owned is not None:
+                # Already-bound receipts do not need another durable transition.
+                job=owned.current()
+                if self._bind_input_receipt(job,receipt,state):
+                    owned.transition(lambda value:self._bind_input_receipt(value,receipt,state))
+                return
             with lock(self.root,'research-writer'):
                 job=self._read_job(rid)
                 if self._bind_input_receipt(job,receipt,state):self._append(job)
@@ -799,7 +813,7 @@ class ResearchJobs:
                         self._worker_ready('running' if pending else 'idle')
                         for rid in pending:
                             if self.stop_event.is_set():break
-                            self._run(rid)
+                            self._run_owned(rid)
                         self._worker_ready('idle')
                     else:
                         with self.health_lock:self.worker_state='waiting_for_executor'
@@ -809,7 +823,22 @@ class ResearchJobs:
         """Synchronous harness/worker entry; operates only on explicit submissions."""
         with lock(self.root,'research-executor',nonblocking=True) as claimed:
             if not claimed:return
-            for rid in self._pending():self._run(rid)
+            for rid in self._pending():self._run_owned(rid)
+    def _run_owned(self,rid):
+        """Only called inside this executor's existing exclusive OS lock."""
+        self._owned_execution.claimed=True
+        try:return self._run(rid)
+        finally:
+            self._owned_execution.__dict__.clear()
+
+    def _owned_attempt(self,rid):
+        owned=getattr(self._owned_execution,'attempt',None)
+        return owned if owned is not None and owned.rid==rid else None
+
+    def _execution_job(self,rid):
+        owned=self._owned_attempt(rid)
+        if owned is not None:return owned.current()
+        with lock(self.root,'research-writer'):return self._read_job(rid)
     def _kernel(self,stage,rows,**kw):
         with measure(stage.lower()+'.calculation'):
             return self._calculate(stage,rows,**kw)
@@ -821,11 +850,15 @@ class ResearchJobs:
         from research.p2_validation import run_p2
         return run_p2(rows,**kw)
     def _horizon(self,rid,h,**changes):
-        with lock(self.root,'research-writer'):
-            job=self._read_job(rid)
+        def mutate(job):
             for row in job['horizons']:
                 if row['horizon']==h:row.update(changes)
             job['progress']={'completed':sum(r['p1_status'] not in ('pending','running') and r['p2_status'] not in ('pending','running') for r in job['horizons']),'total':len(job['horizons'])}
+        owned=self._owned_attempt(rid)
+        if owned is not None:return owned.transition(mutate)
+        with lock(self.root,'research-writer'):
+            job=self._read_job(rid)
+            mutate(job)
             self._append(job)
     def _trial(self,plan,prepared,phase,horizon,relationship,inputs,profile,impl,*,discovery_effect=None,discovery_trial=None,execution_context=None, direction_binding=None):
         with measure('inputs.hashing'):
@@ -874,7 +907,7 @@ class ResearchJobs:
             'admission_results':[ref(admission)],'validation_results':[ref(validation)] if validation else []}
         return self.store.put('link',body,body)
     def _record_access(self,rid,plan,phase,horizon,*,direction_binding=None):
-        with lock(self.root,'research-writer'):job=self._read_job(rid)
+        job=self._execution_job(rid)
         body = {'event':'sample_access_started','plan_id':plan['plan_id'],'period':period_for(plan,phase,horizon),
                 'classification':plan['profile']['exposure_classification'],
                 'description':'Access intent recorded before loading; interruption means exposure is possible, not certified untouched.'}
@@ -891,14 +924,34 @@ class ResearchJobs:
         # Lifetime is one frozen submission attempt, never the web session.
         with profiling(join_existing=True) as performance:
             try:
+                if getattr(self._owned_execution,'claimed',False):
+                    with lock(self.root,'research-writer'), measure('attempt.claim_verification'):
+                        job=self._read_job(rid)
+                        if job is None or job['status'] not in RUNNABLE:return
+                        self._owned_execution.attempt=OwnedAttempt(self,job,self._submission(rid))
                 actual=implementation()
                 with execution_inputs(self.root,actual):
                     if not configured(self.root):return self._execute(rid)
-                    submission=self._submission(rid);job=self._read_job(rid)
+                    submission=self._submission(rid);job=self._execution_job(rid)
                     self._execution_snapshot.value={'request_id':rid,'results':deepcopy(job.get('results',[]))}
                     with consumer(self.root,actual,submission.get('frozen_plan'),request_id=rid):
                         return self._execute(rid)
+            except OwnershipLost as exc:
+                self._diagnostic('EXECUTION_OWNERSHIP_ENDED',request_id=rid,
+                    message=str(exc),reconciliation_required=True)
+            except AttemptCancelled:
+                # Cancellation can also race the ordinary error handler's
+                # attempted failed/blocked publication. Retain cancellation.
+                try:
+                    self._update(rid,status='cancelled',stage='cancelled',
+                        message='Execution stopped at a safe checkpoint. Committed results are retained.')
+                except OwnershipLost as exc:
+                    self._diagnostic('EXECUTION_OWNERSHIP_ENDED',request_id=rid,
+                        message=str(exc),reconciliation_required=True)
             finally:
+                owned=self._owned_attempt(rid)
+                if owned is not None:owned.valid=False
+                self._owned_execution.__dict__.pop('attempt',None)
                 self._execution_snapshot.__dict__.pop('value',None)
                 # Logging must not change a scientific outcome or recovery path.
                 try:self._diagnostic('RESEARCH_ATTEMPT_PERFORMANCE',request_id=rid,performance=performance.report())
@@ -909,8 +962,7 @@ class ResearchJobs:
         plan=None;input_phase='P1';input_admission=None;followup_read=None
         try:
             # Internal/direct invocation must also preserve terminal requests.
-            with lock(self.root,'research-writer'):
-                initial=self._read_job(rid)
+            initial=self._execution_job(rid)
             if initial['status'] in TERMINAL:return
             self._check(rid);submission=self._submission(rid);profile=submission['research_spec']
             self._update(rid,status='resolving',stage='preflight',message='Verifying the frozen Research Spec and exact input bindings.')
@@ -926,7 +978,7 @@ class ResearchJobs:
             adapter=self.adapter
             if adapter is None:
                 from research import inputs as adapter
-            with lock(self.root,'research-writer'):previous=self._read_job(rid)
+            previous=self._execution_job(rid)
             if previous.get('plan'):
                 planrecord=self.store.resolve('plan',previous['plan']);plan=planrecord['body']
             else:
@@ -1084,10 +1136,12 @@ class ResearchJobs:
                     links=[r for r in links if self.store.resolve('link',r)['body']['relationship']!=ref(relationship)]+[ref(link)]
                     self._horizon(rid,horizon,p2_status=p2['body']['decision']);self._update(rid,results=links)
             self._check(rid);self._update(rid,status='succeeded',stage='complete',message='Research execution completed. Each horizon retains its own scientific outcome.',results=links)
-        except Cancelled:
+        except (Cancelled,AttemptCancelled):
             self._update(rid,status='cancelled',stage='cancelled',message='Execution stopped at a safe checkpoint. Committed results are retained.')
         except WaitingForInputs as exc:
             self._wait_for_inputs(rid,exc.receipt)
+        except OwnershipLost:
+            raise
         except Exception as exc:
             from data.shared_inputs import MissingInput,InvalidInput
             if getattr(exc,'cancelled',False) or type(exc).__name__=='InputsCancelled':
