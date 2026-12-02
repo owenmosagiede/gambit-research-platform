@@ -75,41 +75,13 @@ def number(value):
     return n
 
 
-def _rows(stream):
-    """Incremental JSON array decoder; no full aligned sample in memory."""
-    decoder = json.JSONDecoder(parse_constant=lambda _: (_ for _ in ()).throw(ValueError('Nonfinite JSON')))
-    buffer = ''; eof = False
-    def more():
-        nonlocal buffer, eof
-        chunk = stream.read(65536); eof = not chunk; buffer += chunk
-        if len(buffer) > 1024 * 1024: raise Unavailable('Evidence row exceeds bound')
-    def space():
-        nonlocal buffer
-        buffer = buffer.lstrip()
-        while not buffer and not eof: more(); buffer = buffer.lstrip()
-    space()
-    if not buffer.startswith('['): raise ValueError('Expected array')
-    buffer = buffer[1:]; space()
-    if buffer.startswith(']'): buffer = buffer[1:]
-    else:
-        while True:
-            while True:
-                try: row, end = decoder.raw_decode(buffer); break
-                except json.JSONDecodeError:
-                    if eof: raise
-                    more()
-            if not isinstance(row, dict): raise ValueError('Expected evidence row')
-            buffer = buffer[end:]; yield row; space()
-            if buffer.startswith(']'): buffer = buffer[1:]; break
-            if not buffer.startswith(','): raise ValueError('Expected separator')
-            buffer = buffer[1:]; space()
-    space()
-    if buffer: raise ValueError('Trailing evidence bytes')
+from research.evidence_json import rows as _rows
+from research.evidence_storage import Payload
 
 
-def _chart(path, mode, check):
+def _chart(payload, mode, check):
     points=[]; stride=1; count=0; total=0.; last=None; previous=None
-    with path.open('r', encoding='utf-8') as stream:
+    with payload.text(check) as stream:
         for row in _rows(stream):
             check()
             if mode == 'CS':
@@ -172,16 +144,11 @@ def project_trial(root, trial, *, deadline=None):
                 raise Unavailable('Evidence exceeds bound or has invalid identity')
             consumed += size
             if consumed>MAX_TRIAL_BYTES: raise Unavailable('Trial evidence exceeds bound')
-            path=source_path(root,f'storage/payloads/sha256/{sha[:2]}/{sha}.json'); before=signature(path)
-            if before[2]!=size: raise ValueError('Evidence length mismatch')
-            actual=hashlib.sha256()
-            with path.open('rb') as stream:
-                for chunk in iter(lambda:stream.read(65536),b''): check(); actual.update(chunk)
-            if actual.hexdigest()!=sha: raise ValueError('Evidence hash mismatch')
+            payload=Payload(root, member)
             if role in SMALL:
-                artifacts[role]=_small(read_document(path,1024*1024))
-            else: chart=_chart(path,mode,check)
-            if signature(path)!=before: raise ValueError('Evidence changed during projection')
+                payload.verify(check)
+                artifacts[role]=_small(payload.json(1024*1024))
+            else: chart=_chart(payload,mode,check)
             check(); checked.append({'role':role,'blob_sha256':sha})
     value={'version':VERSION,'authority':authority,'artifact_manifests':trial['body'].get('artifact_manifests',[]),
            'verified_at':datetime.now(timezone.utc).isoformat(), 'verified_epoch':time.time(),

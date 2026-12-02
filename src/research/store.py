@@ -88,9 +88,8 @@ class ResearchStore:
         return self.get(kind,identity) if self.path(kind,identity).is_file() else None
     @measure('publication.payload')
     def payload(self,role,value):
-        data=canonical(value)+b'\n';sha=hashlib.sha256(data).hexdigest()
-        install_bytes(inside(self.root,f'storage/payloads/sha256/{sha[:2]}/{sha}.json'),data)
-        return {'role':role,'blob_sha256':sha,'format':'json','byte_count':len(data)}
+        from .evidence_storage import publish
+        return publish(self.root,role,value)
     @measure('publication.artifact')
     def artifact(self,key,values):
         members=[self.payload(k,v) for k,v in sorted(values.items())]
@@ -103,11 +102,11 @@ class ResearchStore:
     def verify_artifact(self,reference):
         identifier(reference['id']);p=inside(self.root,'storage/catalog/trial_artifacts/'+reference['id']+'/manifest.json');a=read_json(p)
         if ref(a)!=reference or a['id']!='ARTIFACT_'+digest({k:v for k,v in a.items() if k!='id'}):raise ResearchError('Artifact manifest mismatch')
+        from .evidence_storage import Payload
         for m in a['members']:
-            sha=m['blob_sha256']
-            if len(sha)!=64 or any(c not in '0123456789abcdef' for c in sha):raise ResearchError('Bad payload hash')
-            data=inside(self.root,f'storage/payloads/sha256/{sha[:2]}/{sha}.json').read_bytes()
-            if hashlib.sha256(data).hexdigest()!=sha or len(data)!=m['byte_count']:raise ResearchError('Artifact corruption')
+            try:Payload(self.root,m).verify()
+            except ResearchError as exc:
+                raise ResearchError('Artifact corruption: '+str(exc)) from exc
         return a
     def results_for_recipe(self,recipe_id):
         """Read authority by exact recipe ID; indexes/projections are not metrics."""

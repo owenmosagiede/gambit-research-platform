@@ -16,6 +16,7 @@ import sys
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'src'))
 from data.feature_store import FeatureStore
 from research.store import lock
+from research.evidence_storage import Payload
 
 FOLDERS = ('src', 'ui', 'tools', 'definitions', 'specs', 'config', 'storage', 'deploy')
 RUNTIME_FILES = ('requirements-data.txt', 'requirements-cloud.lock')
@@ -72,7 +73,9 @@ def inventory(root, destination=None):
         if p.suffix == '.json' and relative.startswith(('storage/catalog/','definitions/')):
             for member in members(json.loads(p.read_bytes())):
                 key=f"storage/payloads/sha256/{member['blob_sha256'][:2]}/{member['blob_sha256']}.{member['format']}"
-                if not (root/key).is_file(): externals[key]=member
+                if relative.startswith('storage/catalog/trial_artifacts/'):
+                    Payload(root,member).verify()  # physical closure is in selected()
+                elif not (root/key).is_file(): externals[key]=member
         if destination:
             target=destination/relative;target.parent.mkdir(parents=True,exist_ok=True)
             shutil.copyfile(p,target)

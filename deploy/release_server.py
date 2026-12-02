@@ -42,15 +42,23 @@ def safe_target(root, name):
 
 def require_packed_reader(root, prospective):
     """Packed data is irreversible to a loose-only reader, not to the data."""
-    if not next((root/'storage/catalog/lineage_packs').glob('*.json'), None):
-        return
-    required = {'src/data/feature_store.py': b'PackedLineage',
-                'src/data/lineage_packs.py': b'fx_row_lineage_pack_v1'}
+    required = {}
+    if next((root/'storage/catalog/lineage_packs').glob('*.json'), None):
+        required.update({'src/data/feature_store.py': b'PackedLineage',
+                         'src/data/lineage_packs.py': b'fx_row_lineage_pack_v1'})
+    if ((root/'storage/catalog/research_payload_storage/activation.json').exists()
+            or next((root/'storage/catalog/research_payload_encodings').glob('*.json'), None)):
+        required.update({'src/research/evidence_storage.py': b'gambit_research_evidence_gzip_v1',
+                         'src/research/store.py': b'from .evidence_storage import Payload',
+                         'src/read_model/chart_evidence.py': b'from research.evidence_storage import Payload',
+                         'src/api/feature_research.py': b'from research.evidence_storage import Payload',
+                         'tools/verify_cloud_store.py': b'from research.evidence_storage import Payload',
+                         'tools/cloud_migration.py': b'from research.evidence_storage import Payload'})
     for name, marker in required.items():
         path = safe_target(root, name)
         data = prospective.get(name, path.read_bytes() if path.is_file() else None)
         if data is None or marker not in data:
-            raise RuntimeError('Stored lineage packs require a compatible reader; blocked '+name)
+            raise RuntimeError('Stored encodings require a compatible reader; blocked '+name)
 
 
 def rollback_files(folder, record):
