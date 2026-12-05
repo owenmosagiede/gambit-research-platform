@@ -82,6 +82,32 @@ class ReadModelTests(unittest.TestCase):
         self.assertEqual(refreshed['projection_sha256'],new['projection_sha256'])
         self.assertEqual(refreshed['extraction']['rebuilt'],{})
 
+    def test_request_event_routes_match_materialized_history_and_source_baselines(self):
+        from read_model.unit_cache import unpack
+        class MaterializedRoutes(dict):
+            def __init__(self, db):
+                super().__init__(); self.db = db
+            def add(self, rid, name, path):
+                value = self.db.execute("SELECT value FROM units WHERE kind='event' AND id=?", (path,)).fetchone()[0]
+                self.setdefault(rid, []).append((name, unpack(value)))
+        self.submit(); self.jobs.run_pending_once(); self.submit('NEGATIVE')
+        before = self.files(); materialized = self.base/'materialized-serving'
+        with patch('read_model.extract.VerifiedEventRoutes', MaterializedRoutes):
+            expected = build(self.root, materialized)
+        actual = build(self.root, self.output)
+        self.assertEqual(expected['projection_sha256'], actual['projection_sha256'])
+        self.assertEqual(expected['counts'], actual['counts'])
+        a = connect(current(materialized)[0]); b = connect(current(self.output)[0])
+        try:
+            for table in ('experiments','aliases','branches','trials','decisions','relationships','recipes'):
+                self.assertEqual([tuple(r) for r in a.execute('SELECT * FROM '+table+' ORDER BY id')],
+                                 [tuple(r) for r in b.execute('SELECT * FROM '+table+' ORDER BY id')])
+            self.assertEqual([tuple(r) for r in a.execute('SELECT path,signature,sha256 FROM sources ORDER BY path')],
+                             [tuple(r) for r in b.execute('SELECT path,signature,sha256 FROM sources ORDER BY path')])
+        finally: a.close(); b.close()
+        self.assertEqual(before, self.files())
+        self.assertEqual(build(self.root,self.output)['projection_sha256'],actual['projection_sha256'])
+
     def test_failed_compaction_preserves_last_generation_and_research(self):
         self.submit();original=build(self.root,self.output);before=self.files()
         with patch('read_model.projector.compact_if_wasteful',side_effect=OSError('No temporary space')):

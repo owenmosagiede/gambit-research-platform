@@ -24,7 +24,7 @@ from runtime.research_jobs import ResearchJobs
 from read_model.storage import encoded, signature, IntegrityFailure
 from read_model.unit_cache import pack, unpack
 
-MAX_FILES = 200000
+MAX_FILES = 750000
 MAX_RECORD_BYTES = 64 * 1024 * 1024
 REVERIFY_SECONDS = 3600
 
@@ -34,6 +34,38 @@ def compact(value):
     if len(result.encode()) > 256 * 1024:
         raise ValueError('Display row exceeds its metadata bound')
     return result
+
+
+class VerifiedEventRoutes(dict):
+    """Retain verified event addresses; load only the requested event chain.
+
+    The current extraction has already checked each event's source dependency
+    and digest before routing it. Backing values stay in this generation's
+    verified SQLite units, with the existing lossless cache decoder. Experiment
+    units capture their event paths explicitly, and final publication rechecks
+    the captured source signatures. No event body is retained across requests.
+    """
+    def __init__(self, db):
+        super().__init__()
+        self.db = db
+
+    def add(self, rid, name, path):
+        self.setdefault(rid, []).append((name, path))
+
+    def get(self, rid, default=None):
+        if rid is None or rid not in self:
+            return super().get(rid, default)
+        events = []
+        for name, path in super().get(rid):
+            row = self.db.execute("SELECT value FROM units WHERE kind='event' AND id=?", (path,)).fetchone()
+            if row is None:
+                raise IntegrityFailure('Verified event unit disappeared')
+            event = unpack(row[0])
+            if (not isinstance(event, dict) or event.get('request_id') != rid
+                    or name != 'RESEVENT_' + digest(event)):
+                raise IntegrityFailure('Verified event route differs from its source')
+            events.append((name, event))
+        return events
 
 
 class ReadJobs(ResearchJobs):
@@ -63,6 +95,7 @@ class Extractor:
         self.seen = {}; self.used = set(); self.live_units = set(); self.issues = []
         self.rebuilt = Counter(); self.reused = Counter()
         self.jobs = ReadJobs(self.root)
+        self.jobs.snapshot = VerifiedEventRoutes(db)
         # Each extraction must record its own dependencies, not inherit a cache
         # whose verification happened outside this generation's capture.
         _metadata_cache.cache_clear()
@@ -211,7 +244,7 @@ class Extractor:
             try:
                 rid = request_id(event['request_id'])
                 if Path(path).stem != 'RESEVENT_' + digest(event): raise ValueError('Event hash differs')
-                self.jobs.snapshot.setdefault(rid, []).append((Path(path).stem, event))
+                self.jobs.snapshot.add(rid, Path(path).stem, path)
                 event_paths[rid].append(path)
             except (KeyError, ValueError):
                 self.jobs.snapshot.setdefault(None, []).append(path)

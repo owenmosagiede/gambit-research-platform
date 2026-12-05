@@ -12,8 +12,8 @@ SCHEMA = 1
 GENERATION = re.compile(r'[0-9a-f]{32}\Z')
 # Production metadata already exceeds the original 256 MiB pilot allocation.
 # Keep a bounded generation plus room for current, previous and the next build.
-MAX_DATABASE_BYTES = 1024 * 1024 * 1024
-MAX_DIRECTORY_BYTES = 4 * MAX_DATABASE_BYTES
+MAX_DATABASE_BYTES = 4 * 1024 * 1024 * 1024
+MAX_DIRECTORY_BYTES = 3 * MAX_DATABASE_BYTES
 
 
 def file_digest(path):
