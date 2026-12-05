@@ -139,8 +139,8 @@ python -B tools/project_read_model.py --root /absolute/isolated/research --outpu
 Without `--watch-seconds`, this performs **one** build. Nothing is scheduled.
 `--watch-seconds 30` is an explicit continuous-projector option for a separately
 authorized service. One output-only lock prevents two builders. The default build
-budget is 600 seconds, 200,000 captured metadata files, 64 MiB per source record,
-1 GiB per closed database and 4 GiB for the serving directory.
+budget is 600 seconds, 750,000 captured metadata files, 64 MiB per source record,
+4 GiB per closed database and 12 GiB for the serving directory.
 The initial production shadow exceeded the earlier 256 MiB pilot database cap.
 Production-sized query qualification also exposed temporary sorting of large
 provenance values. Queries now sort compact identities first, then fetch only
@@ -161,7 +161,7 @@ published snapshot, which visibly ages. No pressure response changes research.
 
 Cleanup removes expired generation files (default one hour), always retaining
 the current and previous generations. It can expire older cursors earlier under
-disk pressure to reserve 1 GiB for the next build; those clients receive 410
+disk pressure to reserve 4 GiB for the next build; those clients receive 410
 and refresh. This bounds retention without starving continuous publication. A build interrupted before pointer publication
 leaves the previous generation. If interrupted after pointer and before clearing
 integrity status, serving remains conservatively unavailable until a successful
@@ -305,3 +305,13 @@ equality baseline. Qualification must compare current serving records against th
 frozen authoritative metadata and verify complete request/result coverage. Keep
 all detected integrity failures visible; do not discard immutable-source checksum
 baselines to make a refresh pass.
+
+The held production rebuild measured 1,043,173,376 bytes for 2,012 requests,
+including 1,323 completed positioning/flow requests. The former 1 GiB cap left
+under 3% growth room. The 4 GiB generation and 12 GiB directory ceilings retain
+current, previous and next generations within finite bounds; they allocate no
+space in advance. Qualify physical boot-disk headroom for those generations, a
+SQLite rollback journal, and the existing free-space reserve before activation.
+Preserved failed builds may be losslessly encoded only after exact recovery
+checks; their original failure logs, timestamps and immutable-source baselines
+remain retained. Scientific source/evidence retention is a separate concern.
