@@ -288,3 +288,20 @@ configuration, not a measured promise about production throughput. If cache work
 cannot keep up within its bounds, charts become visibly unavailable; never slow,
 restart or alter research to make a page pass. Rollback changes code or disposable
 serving data only, never research records or execution approval bindings.
+
+
+### Request-scoped event replay
+
+Metadata projection routes verified event paths to their request and keeps event
+bodies in the current generation's verified SQLite unit cache. Replaying one
+request loads only its chain; unrelated event bodies do not accumulate in Python
+memory. Cache expansion checks, event checksums, request ownership, complete
+chain verification and the final source-signature check remain enforced.
+The metadata discovery budget remains finite at 750,000 source paths; numerical
+payload and lineage traversal remain outside the projector.
+
+A published generation that predates completed requests is not a valid whole-store
+equality baseline. Qualification must compare current serving records against the
+frozen authoritative metadata and verify complete request/result coverage. Keep
+all detected integrity failures visible; do not discard immutable-source checksum
+baselines to make a refresh pass.
